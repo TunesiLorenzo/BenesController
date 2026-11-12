@@ -435,6 +435,84 @@ class ArduinoPowerMeter:
         self._raw_running = True
         self._raw_last_received = self.stream_start_time
 
+    def capture_with_events(self, total_s: float, events, stop=None, progress=None) -> dict:
+        """Stream raw optical samples for ``total_s`` while running timed actions.
+
+        ``events`` is a sequence of (seconds after start, callable). Just
+        before each callable runs, the serial buffer is drained, so its
+        recorded sample index is the newest sample the PC had received. USB
+        and board latency make the true edge land a little after that index.
+        Returns the A0 values, jump-flag indices, each event's (index, time)
+        and the observed sample period.
+        """
+        if not math.isfinite(total_s) or total_s <= 0:
+            raise ValueError("Capture duration must be positive and finite")
+        events = sorted(events, key=lambda event: event[0])
+        with self._read_lock:
+            if self.serial is None or self.settings["stream_format"] != "raw":
+                raise RuntimeError("Connect the Arduino with the raw optical stream first")
+            if self._calibration_capture:
+                raise RuntimeError("The Arduino is busy with a calibration capture")
+            self._start_stream_unlocked()
+            values = []
+            jump_indices = []
+            marks = []
+            tail = b""
+            skipped = 0
+            start = self.stream_start_time
+            last_received = start
+            next_progress = start + 0.25
+
+            def drain():
+                nonlocal tail, skipped, last_received
+                waiting = self.serial.in_waiting
+                if not waiting:
+                    return False
+                frames, tail, lost = self._decode_optical_frames(tail + self.serial.read(waiting))
+                skipped += lost
+                for optical, jump in frames:
+                    if jump:
+                        jump_indices.append(len(values))
+                    values.append(optical)
+                last_received = time.perf_counter()
+                return True
+
+            try:
+                pending = 0
+                while True:
+                    now = time.perf_counter()
+                    if stop is not None and stop.is_set():
+                        break
+                    if pending < len(events) and now - start >= events[pending][0]:
+                        drain()
+                        index = len(values)
+                        fired = time.perf_counter()
+                        events[pending][1]()
+                        marks.append((index, fired - start))
+                        pending += 1
+                        continue
+                    if now - start >= total_s:
+                        drain()
+                        break
+                    if not drain():
+                        if now - last_received > 0.5:
+                            raise RuntimeError("Raw Arduino stream stopped; check the connection, baud rate, and sketch")
+                        time.sleep(0.0002)
+                    if progress is not None and now >= next_progress:
+                        progress(now - start, len(values))
+                        next_progress = now + 0.25
+            finally:
+                self._stop_stream_unlocked()
+        elapsed = last_received - start
+        return {
+            "values": values,
+            "jump_indices": jump_indices,
+            "events": marks,
+            "elapsed_s": elapsed,
+            "sample_period_s": elapsed / len(values) if values and elapsed > 0 else None,
+            "skipped_bytes": skipped,
+        }
+
     def _read_raw_samples(self, duration: float, restart: bool):
         """Decode optical/status frames; retain only an unfinished frame."""
         if not math.isfinite(duration) or duration <= 0:

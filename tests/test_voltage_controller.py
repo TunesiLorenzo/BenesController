@@ -1,7 +1,10 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from benes.core.heater_circuit import DEFAULT_CIRCUIT
 from benes.hardware.voltage_controller import BenesVoltageController
 from benes.core.network import BenesNetwork
 
@@ -62,6 +65,21 @@ class VoltageControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside the default"):
             guarded.drive_with_mirror("S1.1", 7, 8)
         self.assertNotIn((0, 7.0), guarded.board.sent)
+
+    def test_heater_circuit_defaults_to_the_layout_netlist_and_persists_an_import(self):
+        controller = BenesVoltageController(self.names, self.path, board_factory=FakeBoard)
+        self.assertEqual(controller.heater_circuit_path(), DEFAULT_CIRCUIT)
+        controller.set_heater_circuit(Path("other") / "chip.cir")
+        reloaded = BenesVoltageController(self.names, self.path, board_factory=FakeBoard)
+        self.assertEqual(reloaded.heater_circuit_path(), Path("other") / "chip.cir")
+        reloaded.set_heater_circuit(None)
+        self.assertEqual(reloaded.heater_circuit_path(), DEFAULT_CIRCUIT)
+        self.assertEqual(reloaded.settings["offchip_ohm"], {"lead": 0.0, "pad": 0.0, "common": 0.0})
+        reloaded.set_offchip_resistances("0.4", "", 0.2)
+        again = BenesVoltageController(self.names, self.path, board_factory=FakeBoard)
+        self.assertEqual(again.settings["offchip_ohm"], {"lead": 0.4, "pad": 0.0, "common": 0.2})
+        with self.assertRaises(ValueError):
+            again.set_offchip_resistances(-1, 0, 0)
 
     def test_heater_resistance_per_pin_with_global_default_persists(self):
         controller = self.controller()
@@ -148,6 +166,44 @@ class VoltageControllerTests(unittest.TestCase):
         restored = self.controller()
         self.assertEqual(restored.settings["mapping"], {"S1.1": 7, "S1.2": None})
         self.assertEqual(restored.settings["voltage"]["S1.1"], 10.0)
+
+    def test_save_retries_transient_access_error_without_overwriting_pending_file(self):
+        controller = self.controller()
+        old_pending = self.path.with_suffix(".json.tmp")
+        old_pending.write_text("previous pending save", encoding="utf-8")
+        original_replace = os.replace
+        attempts = 0
+
+        def briefly_blocked(source, destination):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("file is in use")
+            return original_replace(source, destination)
+
+        with patch("benes.hardware.voltage_controller.os.replace", side_effect=briefly_blocked), \
+             patch("benes.hardware.voltage_controller.time.sleep") as sleep:
+            controller.set_calibration("S1.1", straight=2.53, cross=0.81)
+
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(old_pending.read_text(encoding="utf-8"), "previous pending save")
+        self.assertEqual(self.controller().settings["calibration"]["S1.1"],
+                         {"straight": 2.53, "cross": 0.81})
+
+    def test_failed_save_preserves_existing_config_and_new_settings(self):
+        controller = self.controller()
+        controller.set_calibration("S1.1", straight=2.52, cross=0.76)
+        with patch("benes.hardware.voltage_controller.os.replace",
+                   side_effect=PermissionError("file is in use")), \
+             patch("benes.hardware.voltage_controller.time.sleep"):
+            with self.assertRaisesRegex(OSError, "new settings remain in"):
+                controller.set_calibration("S1.1", straight=2.53, cross=0.81)
+
+        self.assertEqual(self.controller().settings["calibration"]["S1.1"],
+                         {"straight": 2.52, "cross": 0.76})
+        [pending] = self.path.parent.glob("config.json.*.tmp")
+        self.assertIn('"cross": 0.81', pending.read_text(encoding="utf-8"))
 
     def test_connect_sends_saved_values_and_calibration_follows_state(self):
         controller = self.controller()

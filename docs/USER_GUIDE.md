@@ -75,13 +75,13 @@ To check the topology, solver and drivers without hardware, run `python -m unitt
 
 ## GUI tour
 
-The window has seven tabs, ordered by workflow, and a status strip under the title that names the running step and shows its progress on every tab.
+The window has seven tabs, ordered by workflow. The shared header selects **OSA** or **Power meter** and shows whether that detector is connected. With the power meter selected, its current dBm reading stays visible in yellow on every tab. The status strip below it names the running step and shows progress.
 
 | Tab | What you do there | Key controls |
 | --- | --- | --- |
 | Routing | Pick routes, set MZI states, route full permutations, evaluate a configuration | Route explorer diagram, **X / = / 0** per MZI, **Route permutation**, **Shuffle**, **Apply path (drive bar/cross)**, **Evaluate Configuration**, **Optimize voltages**, **All off / Restore previous routing + lasers** |
-| Hardware | Connect instruments (tried automatically at startup); **Devices** status list; sub-tabs Voltage board, OSA & output switch, Arduino meter, HP 8152A meter, Newport lasers (laser current and TEC per slot) | **Connect all**, **Connect**, **Dry run**, **Simulate**, **Selector setup…**, **Route + read**, **Read all outputs**, **Start stream**, **MZI ↔ pin mapping / calibration…**, Newport **Set**, **Turn ON / OFF**, **ALL CURRENT OFF**, **Detach** |
-| MZI calibration | Find each MZI's bar and cross voltages; check states | **Detection**, **Sweep selected MZI**, **Calibrate all visible MZIs**, **Alignment check (all 0 V)**, **Check routed states**, **Check all routes with power meter**, **Detect six lasers** |
+| Hardware | Connect instruments (tried automatically at startup); **Devices** status list; sub-tabs Voltage board, OSA & output switch, Arduino meter, HP 8152A meter, Newport lasers (laser current and TEC per slot) | **Connect all**, **Connect**, **Dry run**, **Simulate**, **Selector setup…**, **Start stream**, **MZI ↔ pin mapping / calibration…**, Newport **Set**, **Turn ON / OFF**, **ALL CURRENT OFF**, **Detach** |
+| MZI calibration | Find each MZI's bar and cross voltages; check states | Meter and laser settings, **Sweep selected MZI**, **Calibrate all visible MZIs**, **Alignment check (all 0 V)**, **Check routed states**, **Check all routes with power meter**, **Detect six lasers** |
 | Thermal crosstalk | Manual voltage scans per switch and the automatic κ matrix | **Scan selected switches**, **Plan**, **Run matrix**, **X axis**, **Open results…** |
 | Dataset coverage | Link a dataset folder, save acquisitions, run batch scans, see coverage | **Initialize full 720-permutation set**, **Save six-laser configuration**, **Run all 720 output permutations**, **Run all 4096 switch states**, **Analyse** |
 
@@ -121,13 +121,19 @@ Every voltage sent to the board is checked against the heater's current density,
 
 ## MZI calibration
 
-Calibration finds each MZI's bar and cross voltages, which every later route, scan and check sends. Each MZI is swept with a *probe*: one lit input, one read output, and every other MZI in a fixed state, so the light reaches that output in only one of the swept MZI's states.
+Calibration finds each MZI's bar and cross voltages, which every later route, scan and check sends. The OSA, HP 8152A and Arduino + HP BNC methods sweep each MZI with a *probe*: one lit input, one read output, and every other MZI in a fixed state, so the light reaches that output in only one of the swept MZI's states. **Power Meter (New)** uses joint routing-table optimization as described below.
 
 ![MZI calibration: the probe, and the cos² fit with its first maximum, quadrature and first null](images/mzi_calibration.png)
 
-Uncalibrated MZIs stay cross at 0 V. Once an MZI is calibrated, later probes may hold it at bar so the detector can see further, which is why calibration runs in rounds.
+The probe-based methods treat uncalibrated MZIs as cross at 0 V. Once an MZI is calibrated, later probes may hold it at bar so the detector can see further. **Power Meter (New)** starts with unknown states at 0 V and verifies its final voltages before saving.
 
 ### Choose a detection method
+
+Use the **Measurement detector** control in the shared header above the tabs.
+It shows whether the selected OSA or power meter is connected. When power-meter
+mode is selected, the yellow header readout stays visible in every tab: it reads
+the HP directly for HP modes, or the calibrated Arduino/HP BNC value for the
+Arduino mode.
 
 | | OSA · all lasers on | Power meter · one laser at a time |
 | --- | --- | --- |
@@ -142,10 +148,66 @@ Uncalibrated MZIs stay cross at 0 V. Once an MZI is calibrated, later probes may
 
 1. Map pins and heater resistances in **MZI ↔ pin mapping / calibration…** and save.
 2. Initialize a dataset in **Dataset coverage**; calibration runs are saved in its `calibration/` folder.
-3. Pick the **Detection** method. The **Probe** column then shows how each MZI will be read, for example `In 1 → Out 5, bright when cross; S2.1 at bar`, or where to move the detector if it cannot be seen.
+3. Pick the detector in the shared header. The **Probe** column then shows how each MZI will be read, for example `In 1 → Out 5, bright when cross; S2.1 at bar`, or where to move the detector if it cannot be seen.
 4. Set the low and high voltage, step and settle time.
 5. Press **Sweep selected MZI**, check its plot, then **Save the voltages found**. Or press **Calibrate all visible MZIs** to run every round, grouped by input and output so lasers and the JDSU move as little as possible.
 6. With the OSA method, tick **Then check all-cross and all-bar** to verify the result.
+
+### Power Meter (New): complete shared-table calibration
+
+Connect the voltage board, Newport lasers, HP 8152A and JDSU selector. Keep
+mapped laser TECs on and select an initialized dataset. Choose **Power meter**,
+**Power Meter (New)** and **JDSU common (any output)**, set the allowed voltage
+interval and heater settle time, then press **Calibrate complete cross/bar
+table**. All six inputs and outputs must be available. There is no separate
+behavior-check routine to run first.
+
+The run obtains one cross/bar voltage pair for each of the 12 switches. Each
+laser remains at its fixed wavelength and input, and only one input emits at a
+time, so an integrated power meter can identify the source without an OSA.
+Unknown states at 0 V are allowed. **Sweep selected MZI**, probe path choices and
+OSA checks do not apply to this complete shared-table method.
+
+The stages run automatically:
+
+1. Measure detector background/noise with all sources off, then confirm usable
+   light from every input separately.
+2. Scan coarse heater positions in V² and fit resolved fringes to initialize
+   candidate voltage pairs. These observations alone do not establish labels.
+3. Refine all 24 entries against measured routing performance in several
+   configurations, exercising both states and input arms of every switch.
+   Minimize wrong-output power divided by total received power, with a
+   received-power guard. A good point must work in multiple configurations.
+4. Repeat bounded adaptive updates until voltages settle within **converged
+   at [V]** (default 0.05 V). **Max rounds** defaults to 6; a bounded automatic
+   restart can replace a stalled table within that budget.
+5. Verify cross/bar assignments, both states and input arms for every MZI, all
+   36 input/output pairs, and complete configurations withheld from fitting.
+   The **Pass margin [dB]** sets required output discrimination. Save all
+   voltages together only after convergence and every required check passes.
+
+Voltage scans keep their laser and JDSU output fixed to avoid selector delays
+at every point. Watch the current phase, laser/output selection and raw reads
+in the live view and Output matrix. Plots show measured wrong-output routing
+loss; cross and bar curves are independent, not complementary curves inferred
+from one another. Table entries remain provisional until the saved status is
+shown. Signed raw readings and failed attempts remain in the diagnostics;
+missing power cannot count as a perfect null.
+
+Results and `pm_checkpoint.json` are written to the dataset calibration folder.
+To resume, select **Resume Power Meter (New) run...** and choose that checkpoint,
+keeping the same pin mapping, input wavelength mapping and detection setup.
+Only version 3 `joint_table_v3` checkpoints can resume; previous-method
+checkpoints require a new run. Stop and errors return heaters to 0 V. Complete
+run cleanup switches laser emission off and keeps TECs on. Failed verification
+leaves the previous saved calibration in place.
+
+A shared pair may fail when thermal coupling or wavelength dependence changes
+its response across configurations. Withheld checks expose some such conflicts;
+they cannot guarantee the exact optimum in every possible permutation. Inspect
+failed checks when the run cannot obtain a verified table.
+
+### Other power-meter methods
 
 With **Arduino + HP BNC**, each voltage is measured by Arduino A0. If the ADC
 mean is below the low limit (default 7) or at/above the high limit (default
@@ -157,7 +219,7 @@ that point directly over GPIB with HP autoranging, then restores the BNC range.
 The saved range CSV marks these points as `HP GPIB autorange`. If that read is
 also unavailable, the point remains flagged `low` and is dropped below 1 count.
 
-With any power meter, each curve starts by re-reading its first voltage until
+With the HP 8152A and Arduino probe sweeps, each curve starts by re-reading its first voltage until
 two readings agree within 10 % (up to 25 reads, 0.2 s apart). A Newport laser
 can start emitting after its settle time has passed; without this check the
 first point would be read in the dark. Accepted points are converted with the saved BNC
@@ -165,15 +227,14 @@ reference and shown in dBm. No later voltage pass is used.
 
 ### What is evaluated
 
-Each sweep is fitted against heater drive $x$:
+For the probe-based methods, each sweep is fitted against heater drive $x$:
 
 $$
 T(x) = \text{offset} + A\,\frac{1 + \cos\left(\pi x / x_\pi + \varphi_0\right)}{2}
 $$
 
 - $x$ is heater power in mW, $x = I^2 R_\text{heater}$ with $I = V / R_\text{total}$, or $x = V^2$ when the resistance is unknown.
-- Usable fit (RMS under 15% of $A$): the bright extreme is the measured point nearest the first fitted maximum, since its flat top hides the peak in the reading noise. The dark extreme is searched across the full sweep, even when it belongs to a later fringe.
-- No usable fit: the extremes come from the data, using two-line contrast for the OSA or power for a meter. Bright points within 2% of the swing resolve to the lowest voltage. With either method, dark points within 1 dB of the measured minimum resolve to the lowest voltage.
+- The fit describes the fringe for analysis. Cross and bar setpoints use the brightest and darkest measured readings across the full sweep. The OSA uses two-line contrast when both lines were measured; a power meter uses optical power. Exact ties resolve to the lowest absolute voltage.
 
 To apply a change in this extraction to a saved run without measuring again, press **Re-extract saved calibration…** in MZI calibration and pick the run's folder. A table shows the voltages in use beside the re-extracted ones; **Apply** saves the changed ones and re-sends the Routing states. Outside the app, `python -m benes.measurements.recalibrate <calibration folder>` prints the same table, and `--apply` writes it into `benes_voltage_config.json` after saving a timestamped `.bak` copy (close the app first, since it rewrites that file from memory).
 
@@ -267,12 +328,12 @@ Results go to `Results/Crosstalk_matrix/<time>_matrix/`: `crosstalk_matrix.json`
 **Single-switch scan**, at the bottom of the tab's controls, sweeps selected switches one by one along the route chosen in Routing and plots the detector response.
 
 1. In **Route explorer**, choose the input and output.
-2. Choose the detection in the **MZI calibration** tab, the same one the matrix uses: the OSA, or a power meter (**HP 8152A**, **Arduino + HP BNC** or **Power Meter (New)**, which reads the HP 8152A) through the JDSU or on one fixed output.
+2. Choose the detector in the shared header, then set the detailed power-meter options in **MZI calibration**: the OSA, or a power meter (**HP 8152A**, **Arduino + HP BNC** or **Power Meter (New)**, which reads the HP 8152A) through the JDSU or on one fixed output.
 3. Select switches (Ctrl/Shift), set limits, step and settle, add a **Comment**.
 4. Optionally press **Test reading and GPIB read rate** (12 triggered readings). The HP filter is 8 Hz off / 2 Hz on, so GPIB rate is not optical bandwidth.
 5. Press **Scan selected switches**. Each switch returns to 0 V after its sweep, also on failure.
 
-With a power meter only the selected input's Newport laser is lit (the lasers return to their earlier states afterwards) and the JDSU is routed to the selected output; a meter fixed on one output needs that output selected. HP and Arduino optical plots use dBm. For Arduino, connect the HP GPIB interface and have a BNC dBm reference: it is taken automatically after the devices connect at launch (input 1 lit, JDSU on output 5, both changeable beside **Set BNC dBm reference** in Routing), or with that button. With **Arduino + HP BNC**, a point outside the ADC window triggers a fixed HP range change and another Arduino reading at the same voltage before the scan advances. The OSA gives peak and window-mean power per voltage (linear mean, shown in dBm), with the JDSU routed to the selected output when it is connected. **X axis** switches the plots between volts and heater power. Each run saves `base_setting.json`, `base_path.png`, one PNG per switch and `crosstalk_dataset.csv` under `Results/Crosstalk_scan/Port{in}-Port{out}_{time}/`. **Open results…** replots any saved scan.
+With a power meter only the selected input's Newport laser is lit (the lasers return to their earlier states afterwards) and the JDSU is routed to the selected output; a meter fixed on one output needs that output selected. HP and Arduino optical plots use dBm. For Arduino, connect the HP GPIB interface and explicitly press **Set BNC dBm reference** in Routing after the optical path is ready (input 1 and JDSU output 5 by default, both selectable). With **Arduino + HP BNC**, a point outside the ADC window triggers a fixed HP range change and another Arduino reading at the same voltage before the scan advances. The OSA gives peak and window-mean power per voltage (linear mean, shown in dBm), with the JDSU routed to the selected output when it is connected. **X axis** switches the plots between volts and heater power. Each run saves `base_setting.json`, `base_path.png`, one PNG per switch and `crosstalk_dataset.csv` under `Results/Crosstalk_scan/Port{in}-Port{out}_{time}/`. **Open results…** replots any saved scan.
 
 ## Measurement workflows
 
@@ -308,7 +369,7 @@ Each scan writes `Results/WDM_scan/<timestamp>/`: `wdm_summary.csv` (one row per
 A dataset folder records which routed input→output pairs have been measured for each permutation.
 
 1. **Choose folder…**, then **Initialize full 720-permutation set** or **Initialize active permutation only**.
-2. Acquire: **Route + read** / **Read all outputs** for the OSA, or **Read current power** for the Arduino.
+2. Acquire a routed **WDM output scan** or **Evaluate Configuration** for the OSA. The common yellow top reading records the latest calibrated Arduino/HP BNC power.
 3. Select the **Inputs** and **Outputs** the reading represents, add a comment, and press **Save latest acquisition**. Each record gets its own folder under `Measurements/` with the raw CSV and a `measurement.json` sidecar.
 4. Press **Analyse** to list missing pairs; the full list goes to `coverage_report.csv`.
 

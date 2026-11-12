@@ -151,7 +151,7 @@ class DatasetMixin:
                    command=self.save_dataset_osa).pack(fill="x")
         ttk.Button(save_box, text="Save latest power reading", command=self.save_dataset_power).pack(
             fill="x", pady=(5, 0))
-        ttk.Label(save_box, text="Use Route + read / Read all outputs before saving OSA data. The selected ports define its coverage.",
+        ttk.Label(save_box, text="Use a WDM output scan before saving OSA data. The selected ports define its coverage.",
                   wraplength=280).pack(anchor="w", pady=(8, 0))
         ttk.Label(controls, textvariable=self.dataset_status_var, wraplength=285,
                   foreground="#9baec6").pack(anchor="w", pady=(12, 4))
@@ -357,11 +357,7 @@ class DatasetMixin:
             for output in OUTPUTS:
                 switch.channel_for(output)
             if not simulate:
-                if not self.newport_controller.connected:
-                    raise RuntimeError("Connect the Newport laser controller in Hardware → Newport lasers "
-                                       "so the batch can turn on the six input lasers")
-                if self.newport_panel.busy:
-                    raise RuntimeError("Wait for the Newport command to finish")
+                self.require_osa_lasers()
             missing_calibration = [name for name in self.network.switches
                                    if self.controller.settings["calibration"][name]["cross"] is None or
                                    self.controller.settings["calibration"][name]["straight"] is None]
@@ -408,6 +404,7 @@ class DatasetMixin:
         self.dataset_batch_stop_button.configure(state="normal")
         self.evaluate_button.configure(state="disabled")
         self.set_osa_reading(True)
+        self.claim_osa_lasers(True)
         for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.crosstalk_tab):
             self.set_tab_state(tab, "disabled")
         self.dataset_metrics_table.delete(*self.dataset_metrics_table.get_children())
@@ -417,13 +414,12 @@ class DatasetMixin:
 
         def worker():
             saved, error = 0, None
+            lasers_started = False
             try:
                 if not simulate:
                     self.after(0, lambda: self.dataset_status_var.set("Checking the six input lasers..."))
-                    switched = self.laser_bank.light_all()
-                    if switched:
-                        self.after(0, lambda ports=", ".join(map(str, switched)): self.dataset_status_var.set(
-                            f"Turned on the laser(s) for input {ports}."))
+                    self.light_osa_lasers()
+                    lasers_started = True
                 for index, (permutation, states) in enumerate(configurations, start=1):
                     if stop_event.is_set():
                         break
@@ -477,6 +473,11 @@ class DatasetMixin:
             except Exception as error_value:
                 error = str(error_value)
             finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception as restore_error:
+                        error = error or f"Could not restore the laser states: {restore_error}"
                 try:
                     self.controller.apply_calibrated_states(original_states)
                 except Exception as restore_error:
@@ -783,6 +784,7 @@ class DatasetMixin:
         self.dataset_batch_stop_button.configure(state="disabled")
         self.evaluate_button.configure(state="normal")
         self.set_osa_reading(False)
+        self.claim_osa_lasers(False)
         for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.crosstalk_tab):
             self.set_tab_state(tab, "normal")
         self.power_down_after("dataset")

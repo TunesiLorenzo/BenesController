@@ -784,7 +784,8 @@ def save_calibration(folder: Path, context: dict, results: dict[str, MZISweep]) 
                       label="After GPIB check" if hp_bnc.get("recovery_method") == "gpib_out_of_window"
                       else "After range adjustment")
         else:
-            axis.plot([point.voltage for point in item.points], values, ".-", label=f"In {item.probe.input + 1}")
+            axis.plot([point.voltage for point in item.points], values, ".-",
+                      label="Measured routing leakage" if item.unit == "fraction" else f"In {item.probe.input + 1}")
         if bnc_reference and point_ranges and len(point_ranges) == len(item.points):
             gpib_points = [(point.voltage, mw_to_dbm(point.power))
                            for point, record in zip(item.points, point_ranges)
@@ -801,7 +802,8 @@ def save_calibration(folder: Path, context: dict, results: dict[str, MZISweep]) 
                           label="Below Arduino ADC floor (limit shown)")
         axis.axvline(item.cross.voltage, color="tab:blue", linestyle="--", label=f"Cross {item.cross.voltage:g} V")
         axis.axvline(item.bar.voltage, color="tab:orange", linestyle="--", label=f"Bar {item.bar.voltage:g} V")
-        axis.set(xlabel="Voltage [V]", ylabel=f"Power [{label}]",
+        axis.set(xlabel="Voltage [V]",
+                 ylabel="Normalized leakage [fraction]" if item.unit == "fraction" else f"Power [{label}]",
                  title=f"{name}: {item.probe.describe()}")
         axis.grid(True)
         axis.legend(fontsize=8)

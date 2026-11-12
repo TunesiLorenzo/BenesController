@@ -11,15 +11,25 @@ from tkinter import messagebox, ttk
 
 from benes.gui.theme import (ACCENT, BG, COLORS, OSA_COLOR, PANEL, POWER_METER_COLOR, TEXT, WDM_COLORS, WIRE,
                              ZERO_VOLT_COLOR, blend)
-from benes.gui.calibration import METER_VIA_JDSU
+from benes.gui.calibration import METER_ARDUINO_HP, METER_HP, METER_VIA_JDSU
 from benes.hardware.power_meter import RANGE_TRACKING_OFF
 from benes.measurements.arduino_hp_range import (DEFAULT_HIGH_ADC, DEFAULT_LOW_ADC, ArduinoHPRangeSweep,
                                                  measure_bnc_reference)
 from benes.measurements.laser_calibration import CalibrationStopped
 from benes.measurements.mzi_characterization import mw_to_dbm
+from benes.core.heater_circuit import circuit_for
+from benes.measurements.in_place_model import (DEFAULT_TRAIN, DEFAULT_VALIDATE, cold_table, current_model_path,
+                                              load_model, migrate_thermal_results, run_in_place_calibration,
+                                              validation_summary)
+from benes.measurements.in_place_plots import plot_run
 from benes.measurements.voltage_optimizer import (OBJECTIVE_LEAK, OBJECTIVE_THROUGH, optimization_plan,
                                                   optimize_paths, osa_line_reader)
 from benes.paths import app_dir
+
+# Laser changes dominate: about this long per training configuration, and per validation one [s].
+IN_PLACE_TRAIN_S, IN_PLACE_VALIDATE_S = 80, 140
+IN_PLACE_POWER_METER = "Power meter (Arduino + HP BNC)"
+IN_PLACE_OSA = "OSA (WDM lines)"
 
 
 @dataclass
@@ -77,28 +87,46 @@ class RoutingMixin:
         self.optimize_button = ttk.Button(controls, text="Optimize voltages",
                                           command=self.toggle_voltage_optimizer)
         self.optimize_button.pack(side="left", padx=(0, 12))
-        self.route_optimizer_running = False
-        self.route_optimizer_stop = None
         self.build_bench_toggle(controls).pack(side="right", padx=(8, 0))
         ttk.Button(controls, text="Reset switches", command=self.reset).pack(side="right")
         ttk.Button(controls, text="Random switches", command=self.randomize).pack(side="right", padx=8)
 
-        self.route_arduino_var = tk.StringVar(value="Arduino: — dBm (connect Arduino and HP)")
-        arduino_readout = ttk.Frame(self.route_tab, padding=(24, 0, 24, 6))
-        arduino_readout.pack(fill="x")
-        ttk.Label(arduino_readout, textvariable=self.route_arduino_var, foreground=POWER_METER_COLOR,
-                  font=("Segoe UI", 11, "bold")).pack(side="left")
-        self.bnc_reference_button = ttk.Button(arduino_readout, text="Set BNC dBm reference",
+        in_place_controls = ttk.Frame(self.route_tab, padding=(24, 0, 24, 8))
+        in_place_controls.pack(fill="x")
+        ttk.Label(in_place_controls, text="In-place detector").pack(side="left")
+        self.in_place_detector_var = tk.StringVar(
+            value=IN_PLACE_POWER_METER if self.power_meter_method() else IN_PLACE_OSA)
+        self.in_place_detector_box = ttk.Combobox(
+            in_place_controls, textvariable=self.in_place_detector_var,
+            values=(IN_PLACE_POWER_METER, IN_PLACE_OSA), state="readonly", width=31)
+        self.in_place_detector_box.pack(side="left", padx=(8, 12))
+        self.in_place_button = ttk.Button(in_place_controls, text="In-place calibration",
+                                         command=self.toggle_in_place_calibration)
+        self.in_place_button.pack(side="left", padx=(0, 8))
+        self.use_in_place_model = tk.BooleanVar(value=False)
+        self.in_place_model_check = ttk.Checkbutton(in_place_controls, text="Use in-place model",
+                                                   variable=self.use_in_place_model,
+                                                   command=self.toggle_in_place_model)
+        self.in_place_model_check.pack(side="left", padx=(0, 12))
+        self.route_optimizer_running = False
+        self.route_optimizer_stop = None
+        self.in_place_running = False
+        self.in_place_model = None
+        self.load_in_place_model()
+
+        reference_controls = ttk.Frame(self.route_tab, padding=(24, 0, 24, 6))
+        reference_controls.pack(fill="x")
+        self.bnc_reference_button = ttk.Button(reference_controls, text="Set BNC dBm reference",
                                                 command=self.start_bnc_reference)
         self.bnc_reference_button.pack(side="left", padx=(14, 0))
         pair = self.saved_bnc_reference_ports()
         self.bnc_input_var = tk.StringVar(value=str(pair["input"]))
         self.bnc_output_var = tk.StringVar(value=str(pair["output"]))
-        ttk.Label(arduino_readout, text="from input").pack(side="left", padx=(10, 4))
-        ttk.Combobox(arduino_readout, textvariable=self.bnc_input_var, values=tuple("123456"),
+        ttk.Label(reference_controls, text="from input").pack(side="left", padx=(10, 4))
+        ttk.Combobox(reference_controls, textvariable=self.bnc_input_var, values=tuple("123456"),
                      state="readonly", width=3).pack(side="left")
-        ttk.Label(arduino_readout, text="at output").pack(side="left", padx=(8, 4))
-        ttk.Combobox(arduino_readout, textvariable=self.bnc_output_var, values=tuple("123456"),
+        ttk.Label(reference_controls, text="at output").pack(side="left", padx=(8, 4))
+        ttk.Combobox(reference_controls, textvariable=self.bnc_output_var, values=tuple("123456"),
                      state="readonly", width=3).pack(side="left")
         for variable in (self.bnc_input_var, self.bnc_output_var):
             variable.trace_add("write", lambda *_: self.remember_bnc_reference_ports())
@@ -116,10 +144,12 @@ class RoutingMixin:
                   wraplength=620).pack(side="left")
         self.power_meter_output_var.trace_add("write", lambda *_: self.draw())
         self.osa_output_var.trace_add("write", lambda *_: self.draw())
+        self.osa_output_var.trace_add("write", lambda *_: self.refresh_osa_sampled_powers())
         # Choosing an OSA output on either page routes the JDSU switch to it.
         self.osa_output_var.trace_add("write", lambda *_: self.osa_output_chosen(self.osa_output_var))
         self._route_arduino_busy = False
         self._route_arduino_last_time = None
+        self._route_arduino_started = None
         self.after(300, self.poll_route_arduino)
 
 
@@ -182,41 +212,75 @@ class RoutingMixin:
         self.canvas.bind("<Configure>", lambda event: self.draw())
         ttk.Label(diagram, text="Green switches have saved bar and cross voltages. Use the X, =, and 0 controls beside each MZI to set cross, bar, or 0 V; clicking an MZI still cycles the states. Type a voltage and press Enter to send it.", padding=(4, 5), wraplength=680).pack(anchor="w", fill="x")
 
+    # Jobs that own the HP meter or the Arduino stream; the header reading pauses while they run.
+    ROUTE_METER_BLOCKERS = {"calibration", "crosstalk", "dataset", "mapping_scan", "power_read", "route_optimize",
+                            "in_place_calibration", "wdm", "osa_read", "laser_detection", "toggle_transient",
+                            "hp_range_test", "hp_meter_test"}
+
+    def route_meter_pause_reason(self):
+        """Why the header reading cannot sample now, or None when it can."""
+        if self.hp_meter_busy:
+            return f"HP meter busy ({self.hp_meter_busy})"
+        running = sorted(self.ROUTE_METER_BLOCKERS.intersection(self.activities))
+        if running:
+            return f"paused during {running[0].replace('_', ' ')}"
+        if self.detection_meter_var.get() == METER_ARDUINO_HP and self.power_meter._calibration_capture:
+            return "paused during calibration capture"
+        return None
+
     def route_arduino_available(self):
-        """Read only while routing is visible and no job owns the Arduino."""
-        page = self.tab_page(self.route_tab)
-        blocked = {"calibration", "crosstalk", "dataset", "mapping_scan", "power_read", "route_optimize"}
-        return (self.power_meter.connected and self.hp_meter_session is not None
-                and self.bnc_reference is not None and not self.hp_meter_busy
-                and not self._bnc_reference_busy and self.notebook.select() == str(page)
-                and not blocked.intersection(self.activities)
-                and not self.power_meter._calibration_capture)
+        """Read the selected power-meter source only while it is not owned by a job."""
+        if not (self.hp_meter_session is not None and self.power_meter_method()
+                and not self._bnc_reference_busy and self.route_meter_pause_reason() is None):
+            return False
+        if self.detection_meter_var.get() != METER_ARDUINO_HP:
+            return True
+        return self.power_meter.connected and self.bnc_reference is not None
+
+    def route_meter_stalled(self):
+        """Show a read that has not come back, instead of leaving the last value frozen."""
+        started = self._route_arduino_started
+        if started is not None and time.monotonic() - started > 3:
+            self.route_arduino_var.set(f"PM: no answer from the meter for {time.monotonic() - started:.0f} s")
 
     def poll_route_arduino(self):
         self.after(300, self.poll_route_arduino)
         if self._bnc_reference_busy:
-            self.route_arduino_var.set("Arduino: measuring dBm reference...")
+            self.route_arduino_var.set("PM: measuring dBm reference...")
+            return
+        if not self.power_meter_method():
+            self._route_arduino_last_time = None
+            return
+        meter_name = self.detection_meter_var.get()
+        if self.hp_meter_session is None:
+            self._route_arduino_last_time = None
+            self.route_arduino_var.set("PM: — dBm (connect HP 8152A)")
+            return
+        if self._route_arduino_busy:
+            self.route_meter_stalled()
+            return
+        reason = self.route_meter_pause_reason()
+        if reason is not None:
+            self._route_arduino_last_time = None
+            self.route_arduino_var.set(f"PM: {reason}")
+            return
+        if meter_name != METER_ARDUINO_HP:
+            self.poll_direct_hp_power(meter_name)
             return
         if not self.power_meter.connected:
             self._route_arduino_last_time = None
-            self.route_arduino_var.set("Arduino: — dBm (connect Arduino)")
-            return
-        if self.hp_meter_session is None:
-            self._route_arduino_last_time = None
-            self.route_arduino_var.set("Arduino: — dBm (connect HP 8152A)")
+            self.route_arduino_var.set("PM: — dBm (connect Arduino)")
             return
         if self.bnc_reference is None:
             self._route_arduino_last_time = None
-            self.route_arduino_var.set("Arduino: — dBm (set BNC reference)")
+            self.route_arduino_var.set("PM: — dBm (set BNC reference)")
             return
         if not self.route_arduino_available():
             self._route_arduino_last_time = None
-            if self.notebook.select() == str(self.tab_page(self.route_tab)):
-                self.route_arduino_var.set("Arduino: paused during measurement")
-            return
-        if self._route_arduino_busy:
+            self.route_arduino_var.set("PM: paused during measurement")
             return
         self._route_arduino_busy = True
+        self._route_arduino_started = time.monotonic()
 
         def acquire():
             try:
@@ -239,12 +303,46 @@ class RoutingMixin:
 
         threading.Thread(target=acquire, daemon=True).start()
 
-    def finish_route_arduino(self, reading, range_dbm, error):
+    def poll_direct_hp_power(self, meter_name):
+        """Refresh the common dBm label for direct HP-based detector modes."""
+        if not self.route_arduino_available():
+            self.route_arduino_var.set("PM: paused during measurement")
+            return
+        self._route_arduino_busy = True
+        self._route_arduino_started = time.monotonic()
+
+        def acquire():
+            try:
+                value = self.hp_meter_session.read_dbm_or_none()
+                error = None
+            except Exception as failure:
+                value, error = None, str(failure)
+            try:
+                self.after(0, self.finish_direct_hp_power, value, meter_name, error)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=acquire, daemon=True).start()
+
+    def finish_direct_hp_power(self, value, meter_name, error):
         self._route_arduino_busy = False
+        self._route_arduino_started = None
         if not self.route_arduino_available():
             return
         if error:
-            self.route_arduino_var.set(f"Arduino: {error}")
+            self.route_arduino_var.set(f"PM: {error}")
+            return
+        source = "HP 8152A" if meter_name == METER_HP else "HP 8152A (Power Meter New)"
+        power = "out of range" if value is None else f"{value:.2f} dBm"
+        self.route_arduino_var.set(f"PM: {power} · {source}")
+
+    def finish_route_arduino(self, reading, range_dbm, error):
+        self._route_arduino_busy = False
+        self._route_arduino_started = None
+        if not self.route_arduino_available():
+            return
+        if error:
+            self.route_arduino_var.set(f"PM: {error}")
         else:
             dbm = self.bnc_reference.dbm_at(reading.raw_mean, range_dbm)
             saturation = " · above ceiling" if reading.raw_mean >= self.power_meter.ceiling else ""
@@ -275,13 +373,7 @@ class RoutingMixin:
         except (OSError, ValueError):
             pass
 
-    def auto_bnc_reference(self):
-        """After connecting at launch, take the reference if every instrument it needs is there."""
-        if (self.bnc_reference is None and self.power_meter.connected and self.hp_meter_session is not None
-                and not self.hp_meter_busy and not self.measurement_busy()):
-            self.start_bnc_reference(automatic=True)
-
-    def start_bnc_reference(self, automatic=False):
+    def start_bnc_reference(self):
         """Pair one steady HP GPIB power reading with Arduino BNC counts.
 
         With the Newport controller connected, only the chosen input is lit;
@@ -291,17 +383,11 @@ class RoutingMixin:
         if self._bnc_reference_busy:
             return
         if not self.power_meter.connected or self.hp_meter_session is None or self.hp_meter_busy:
-            if not automatic:
-                messagebox.showerror("BNC reference unavailable", "Connect both Arduino and HP 8152A first.",
-                                     parent=self)
+            messagebox.showerror("BNC reference unavailable", "Connect both Arduino and HP 8152A first.",
+                                 parent=self)
             return
         source, output = int(self.bnc_input_var.get()), int(self.bnc_output_var.get())
         use_lasers = self.newport_controller.connected and not self.newport_panel.busy
-        if automatic and not use_lasers:
-            # Without the Newport nothing is lit at launch, so the light check would only time out.
-            self.route_arduino_var.set("Arduino: — dBm (Newport not connected; press Set BNC dBm reference "
-                                       "once the reference light is on)")
-            return
         if use_lasers:
             try:
                 self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
@@ -430,13 +516,14 @@ class RoutingMixin:
             raise ValueError("No MZI on the chosen path has a board pin and a known voltage")
         return plan
 
-    def osa_optimizer_setup(self):
+    def osa_optimizer_setup(self, *, all_inputs=False):
         """Every laser on; each read takes the tuned input's WDM line at the MZI's leak output.
 
         That line is the light leaking from that MZI alone, so no laser is switched.
         """
         read_spectrum, wavelengths, half_window, _ = self.calibration_hardware()
-        sources = [self.source] if self.source is not None else sorted(wavelengths)
+        sources = (list(range(self.network.size)) if all_inputs else
+                   [self.source] if self.source is not None else sorted(wavelengths))
         missing = [source + 1 for source in sources if source not in wavelengths]
         if missing:
             raise ValueError(f"Input {missing[0]} has no WDM wavelength; set it in the WDM comb tab")
@@ -447,8 +534,19 @@ class RoutingMixin:
             self.light_osa_lasers()
             return read, light, select_output
 
+        def claim(busy):
+            self.set_osa_reading(busy)
+            self.claim_osa_lasers(busy)
+
+        def close_osa():
+            try:
+                self.finish_osa_lasers()
+            except Exception as failure:
+                return [str(failure)]
+            return []
+
         return OptimizerSetup(sources, OBJECTIVE_LEAK, "on the OSA", open_osa,
-                              lambda: [], self.set_osa_reading, switch)
+                              close_osa, claim, switch)
 
     def meter_optimizer_setup(self):
         """The Arduino through the HP BNC output; the Newport lights the inputs one at a time."""
@@ -627,6 +725,160 @@ class RoutingMixin:
         # Restore brings the optimized voltages back, or the saved calibration they became.
         self.power_down_after("route_optimize", self.bench_snapshot())
 
+    def load_in_place_model(self):
+        path = current_model_path(app_dir() / "Results")
+        try:
+            if migrate_thermal_results(app_dir() / "Results"):
+                self.update_hardware_status(f"Moved earlier runs to {path.parent.name}")
+            self.in_place_model = load_model(path) if path.exists() else None
+        except (OSError, ValueError, KeyError) as error:
+            self.in_place_model = None
+            self.update_hardware_status(f"In-place model not loaded: {error}")
+        self.in_place_model_check.configure(state="normal" if self.in_place_model is not None else "disabled")
+        if self.in_place_model is None:
+            self.use_in_place_model.set(False)
+
+    def active_in_place_model(self):
+        return self.in_place_model if self.use_in_place_model.get() else None
+
+    def heater_circuit(self):
+        """The shared-ground netlist chosen in Mapping, matched to the MZIs."""
+        return circuit_for(self.controller, self.network.switches)
+
+    def toggle_in_place_model(self):
+        self.apply_calibration()
+        self.refresh(keep_selection=True)
+
+    def apply_with_in_place_model(self, states):
+        """With the model on, set ``states`` and re-drive every MZI for the new configuration."""
+        if self.active_in_place_model() is None:
+            return False
+        self.network.states.update(states)
+        self.apply_calibration()
+        self.refresh(keep_selection=True)
+        return True
+
+    def toggle_in_place_calibration(self):
+        if self.in_place_running:
+            self.route_optimizer_stop.set()
+            self.in_place_button.configure(state="disabled")
+        else:
+            self.start_in_place_calibration()
+
+    def start_in_place_calibration(self):
+        """Tune random configurations in place, fit the in-place model, and score it on held-out ones."""
+        try:
+            if self.measurement_busy() or self._bnc_reference_busy:
+                raise RuntimeError("Wait for the current measurement to finish")
+            if self.source is not None:
+                raise ValueError("Set Input to None: the calibration uses every input")
+            cold_table(self.controller, self.network)
+            circuit = self.heater_circuit()
+            detector = self.in_place_detector_var.get()
+            if detector == IN_PLACE_POWER_METER:
+                setup = self.meter_optimizer_setup()
+            elif detector == IN_PLACE_OSA:
+                setup = self.osa_optimizer_setup(all_inputs=True)
+            else:
+                raise ValueError("Choose an in-place detector: power meter or OSA")
+            if setup.objective != OBJECTIVE_LEAK:
+                raise ValueError("The in-place calibration reads each MZI's leak output; put the meter "
+                                 "behind the JDSU in MZI calibration → Detection")
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror("In-place calibration unavailable", str(error), parent=self)
+            return
+        minutes = round((DEFAULT_TRAIN * IN_PLACE_TRAIN_S + DEFAULT_VALIDATE * IN_PLACE_VALIDATE_S) / 60)
+        duration = ("Duration depends on the OSA sweep time and sweeps per reading."
+                    if detector == IN_PLACE_OSA else f"This takes about {minutes} min.")
+        if not messagebox.askyesno(
+                "In-place calibration",
+                f"Tune {DEFAULT_TRAIN} random configurations, fit the in-place model, then compare it with the "
+                f"calibration table on {DEFAULT_VALIDATE} new ones, {setup.detector}. {duration}\n\n"
+                "Keep the bench undisturbed until it finishes.", parent=self):
+            return
+        self.run_in_place_calibration(setup, circuit)
+
+    def run_in_place_calibration(self, setup, circuit):
+        self.in_place_running = self.route_optimizer_running = True
+        self.route_optimizer_stop = stop_event = threading.Event()
+        self.in_place_button.configure(text="Stop in-place calibration")
+        self.in_place_detector_box.configure(state="disabled")
+        for button in (self.optimize_button, self.evaluate_button):
+            button.configure(state="disabled")
+        setup.claim(True)
+        before = self.bench_snapshot()
+        switch = setup.switch
+        previous_output = switch.routed_output if switch is not None else None
+        self.begin_activity("in_place_calibration", f"In-place calibration {setup.detector}...",
+                            DEFAULT_TRAIN + DEFAULT_VALIDATE)
+
+        def on_progress(index, total, phase, run):
+            self.after(0, lambda: self.update_activity(
+                "in_place_calibration", index,
+                detail=f"In-place calibration {setup.detector}: "
+                       f"{phase} configuration {min(index + 1, total)}/{total}"))
+
+        def on_read(source, output, name, voltage, power):
+            text = "below floor" if power <= 0 else f"{mw_to_dbm(power):.2f} dBm"
+            self.after(0, lambda: self.route_arduino_var.set(
+                f"In-place calibration: input {source + 1}, {name} at {voltage:.2f} V → output {output + 1}: {text}"))
+
+        def worker():
+            run = error = None
+            stopped = False
+            try:
+                read, light, select_output = setup.open()
+                run = run_in_place_calibration(
+                    self.controller, self.network, circuit, read, light, select_output, app_dir() / "Results",
+                    allowed=self.optimizer_voltage_allowed, on_progress=on_progress, on_read=on_read,
+                    stop_event=stop_event)
+            except CalibrationStopped:
+                stopped = True
+            except Exception as failure:
+                error = str(failure) or type(failure).__name__
+            finally:
+                cleanup = setup.close()
+                if previous_output is not None:
+                    try:
+                        switch.select_output(previous_output)
+                    except Exception as failure:
+                        cleanup.append(f"JDSU restore: {failure}")
+                if cleanup and error is None:
+                    error = "; ".join(cleanup)
+            try:
+                self.after(0, self.finish_in_place_calibration, run, error, stopped, setup, before, circuit)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_in_place_calibration(self, run, error, stopped, setup, before, circuit):
+        self.in_place_running = self.route_optimizer_running = False
+        self.route_optimizer_stop = None
+        self.in_place_button.configure(text="In-place calibration", state="normal")
+        self.in_place_detector_box.configure(state="readonly")
+        for button in (self.optimize_button, self.evaluate_button):
+            button.configure(state="normal")
+        setup.claim(False)
+        if run is not None:
+            self.load_in_place_model()
+            self.use_in_place_model.set(self.in_place_model is not None)
+            summary = validation_summary(run.validation)
+            try:
+                plot_run(run.folder, circuit)
+            except Exception as failure:
+                summary += f" (figures not drawn: {failure})"
+            self.finish_activity("in_place_calibration", f"In-place calibration done: {summary}")
+            messagebox.showinfo("In-place calibration",
+                                "The in-place model is saved and now used to set configurations.\n\n"
+                                f"Held-out configurations, {summary}.\n\nData: {run.folder}", parent=self)
+        else:
+            outcome = "stopped" if stopped else "failed"
+            self.finish_activity("in_place_calibration", f"In-place calibration {outcome}; no model was saved")
+            if error:
+                messagebox.showerror("In-place calibration", error, parent=self)
+        self.power_down_after("in_place_calibration", before)
+
     @staticmethod
     def describe_optimized_path(path):
         """'In 1 → Out 3 +0.12 dB (leaks −4.1 dB)': routed gain, then the mean leak drop."""
@@ -740,6 +992,8 @@ class RoutingMixin:
             self.clear_permutation_preview()
         to_zero = name not in self.zero_volt_switches and not self.network.states[name]
         crossed = to_zero or name in self.zero_volt_switches
+        if not to_zero and self.apply_with_in_place_model({name: crossed}):
+            return
         try:
             if to_zero:
                 voltage = self.controller.drive_voltage(name, 0.0)
@@ -764,6 +1018,8 @@ class RoutingMixin:
         """Set one MZI directly to cross, bar, or its unbiased 0 V state."""
         if hasattr(self, "clear_permutation_preview"):
             self.clear_permutation_preview()
+        if state != "zero" and self.apply_with_in_place_model({name: state == "cross"}):
+            return
         try:
             if state == "zero":
                 crossed, voltage = True, self.controller.drive_voltage(name, 0.0)
@@ -829,6 +1085,8 @@ class RoutingMixin:
 
     def drive_route_states(self, states, names, zero_others=()):
         """Drive the selected route and clear unused heaters to 0 V."""
+        if not zero_others and self.apply_with_in_place_model({name: states[name] for name in names}):
+            return True
         try:
             for name in zero_others:
                 self.controller.drive_voltage(name, 0.0)

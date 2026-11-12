@@ -126,6 +126,26 @@ class LaserBank:
         self.lit = source
         self._sleep(settle_s)
 
+    def dark(self, *, minimum_settle_s: float = 0.0) -> None:
+        """Turn off every mapped laser without replacing the session snapshot.
+
+        The controller confirms each command by readback. TECs stay on, and
+        ``finish`` can still restore the states saved by ``begin``.
+        """
+        settle_s = max(self.settings["settle_s"], float(minimum_settle_s))
+        if not math.isfinite(settle_s) or settle_s < 0:
+            raise ValueError("Laser settling time must be finite and nonnegative")
+        errors = []
+        for slot in self.settings["slots"].values():
+            try:
+                self.controller.set_output(slot, "laser", False)
+            except Exception as error:
+                errors.append(f"slot {slot}: {error}")
+        self.lit = None
+        if errors:
+            raise RuntimeError("Could not turn off the Newport lasers: " + "; ".join(errors))
+        self._sleep(settle_s)
+
     def finish(self) -> None:
         """Return every mapped laser to the state it had before ``begin``."""
         if self._initial is None:

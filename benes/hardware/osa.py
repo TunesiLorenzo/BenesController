@@ -258,6 +258,21 @@ def get_spectrum(host="192.168.0.200", port=8002, timeout=10, curve=1, fresh_swe
     return scale_curve(raw, xoff, xscale, yoff, yscale)
 
 
+def read_current_spectrum(session, fresh_sweeps=0, curve=1, max_wait_s=30.0):
+    """Download the current curve without starting or changing acquisition.
+
+    With continuous acquisition already running, ``fresh_sweeps=2`` discards
+    buffers that could have begun before an output-selector move.
+    """
+    session.write(f":CUR:SELECT {curve}")
+    session.query(":CUR:SIZE?")
+    buffer = wait_for_fresh_trace(lambda: session.query(":CUR:BUFF?"), fresh_sweeps, max_wait_s)
+    raw = parse_curve(buffer)
+    xoff, xscale, yoff, yscale = (float(session.query(f":CUR:{name}?"))
+                                for name in ("XOFF", "XSCale", "YOFF", "YSCale"))
+    return scale_curve(raw, xoff, xscale, yoff, yscale)
+
+
 # Acquisition settings (Programming the MTS/T-BERD rev 007, ch. 5, "OSASetup").
 MODES = {"Continuous": "0", "Single": "1"}
 RESOLUTIONS = ("FULL", "R01nm", "R02nm", "R03nm", "R04nm", "R05nm")
@@ -322,6 +337,27 @@ def validate_settings(mode, resolution, sensitivity, averaging, start_nm, end_nm
     if _thz(start_nm) - _thz(end_nm) < 0.1:
         raise ValueError("The OSA range must span at least 0.1 THz (about 0.8 nm at 1550 nm)")
     return mode, resolution, sensitivity, averaging, start_nm, end_nm
+
+
+def ensure_continuous_acquisition(session, max_wait_s=30.0, clock=time.monotonic, sleep=time.sleep) -> OSASettings:
+    """Leave the OSA sweeping continuously without changing its optical settings.
+
+    A stopped continuous acquisition is restarted.  A single acquisition is
+    allowed to finish before switching mode, so its trace is never interrupted.
+    """
+    was_single = single_mode(session)
+    status = session.query("STAT:ACQ?")
+    if was_single and status != "STOPPED":
+        wait_until_stopped(session, max_wait_s, clock)
+        status = "STOPPED"
+    if was_single:
+        session.write(f"OSASetup:MODe {MODES['Continuous']}")
+    if was_single or status == "STOPPED":
+        session.write("KEY START")
+    settings = read_settings(session)
+    if settings.mode != "Continuous":
+        raise ValueError(f"The OSA did not accept continuous acquisition; read back: {settings.mode}")
+    return settings
 
 
 def apply_settings(session, mode, resolution, sensitivity, averaging, start_nm, end_nm,

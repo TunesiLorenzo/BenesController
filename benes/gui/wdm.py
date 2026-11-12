@@ -24,6 +24,7 @@ class WDMMixin:
 
     def update_wdm_routing(self):
         """Show where each assigned comb line leaves the network for the current switch states."""
+        self.refresh_osa_sampled_powers()
         if not hasattr(self, "wdm_destination_vars"):
             return
         mapping = self.network.mapping()
@@ -60,6 +61,7 @@ class WDMMixin:
                 messagebox.showerror("WDM plan", str(error), parent=self)
             raise
         self.wdm_status_var.set("Wavelength plan saved.")
+        self.refresh_osa_sampled_powers()
         return True
 
     def set_wdm_assignment(self, assignment):
@@ -94,6 +96,7 @@ class WDMMixin:
             routed = routed_wavelengths(self.network.mapping(), assignment)
             simulate = False
             read_osa = self.osa_reader()
+            self.require_osa_lasers()
             if not switch.connected:
                 raise RuntimeError("Connect the OSA output switch first")
             if outputs is None:
@@ -155,6 +158,7 @@ class WDMMixin:
         if hasattr(self, "evaluate_button"):
             self.evaluate_button.configure(state="disabled")
         self.set_osa_reading(True)
+        self.claim_osa_lasers(True)
         self.wdm_status_var.set(("Evaluating" if evaluation else "Scanning") +
                                 f" outputs {', '.join(map(str, outputs))}"
                                 + (f" ({sweeps} sweeps/output)" if sweeps > 1 else "") + "...")
@@ -168,7 +172,10 @@ class WDMMixin:
 
         def worker():
             results, folder, error = [], None, None
+            lasers_started = False
             try:
+                self.light_osa_lasers()
+                lasers_started = True
                 results = scan_outputs(switch, read, outputs, mapping, assignment, settings["half_window_nm"],
                                        settings["settle_s"], on_result=on_result, stop_event=stop_event)
                 if results:
@@ -185,6 +192,12 @@ class WDMMixin:
                         save_wdm_scan(record, results, complete, comment)
             except Exception as error_value:
                 error = str(error_value)
+            finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception as failure:
+                        error = error or str(failure)
             self.after(0, lambda: self.finish_wdm_scan(results, folder, error, stop_event.is_set(),
                                                        dataset_root is not None, markers, evaluation, mapping,
                                                        assignment, context))
@@ -212,10 +225,12 @@ class WDMMixin:
         if hasattr(self, "evaluate_button"):
             self.evaluate_button.configure(state="normal")
         self.set_osa_reading(False)
+        self.claim_osa_lasers(False)
         self.power_down_after("wdm")
         if results:
             self.osa_switch_status_var.set(f"OSA sampling output {results[-1].output} after the WDM scan")
             self.osa_output_var.set(str(results[-1].output))
+            self.record_osa_sampled_powers(results[-1].wave, results[-1].power, results[-1].output)
         if evaluation and results:
             self.show_configuration_evaluation(results, mapping, assignment, folder, context)
         elif self.wdm_plot_var.get():

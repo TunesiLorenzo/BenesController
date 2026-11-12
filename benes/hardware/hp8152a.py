@@ -3,12 +3,52 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 
 
 DEFAULT_RESOURCE = "GPIB0::23::INSTR"
 RANGES_DBM = tuple(range(-90, 31, 10))
+
+
+def specified_power_floor_mw(head_id):
+    """Return a recognized standard head's nominal lower power limit in mW.
+
+    HP's E5574A User's Guide, Appendix C p189, specifies +3 to -80 dBm
+    for the standard 81521B. Its separately specified 50 pW noise/offset
+    terms can exceed this 10 pW range limit: callers must also account for
+    measured noise. This is neither an upper bound for an invalid reading
+    nor a reason to replace missing data with zero.
+
+    Source: https://www.keysight.com/tr/en/assets/9018-05750/user-manuals/9018-05750.pdf
+    Options and unrecognized heads intentionally have no inferred limit.
+    """
+    identity = str(head_id or "").upper()
+    if not re.search(r"(?<!\d)81521B(?![A-Z0-9])", identity):
+        return None
+    if re.search(r"#\s*\d|\bOPT(?:ION)?\.?\s*[:#]?\s*\d", identity):
+        return None
+    return 10 ** (-80 / 10)
+
+
+def specified_power_uncertainty_mw(head_id, wavelength_nm=1550):
+    """Return (absolute mW, fractional uncertainty) for a supported head.
+
+    The standard 81521B specification is ±4% ±50 pW (HP E5574A User's
+    Guide, Appendix C p189). Restrict this metadata to 1200–1600 nm,
+    where the same table also specifies its noise term. Option-dependent
+    behavior and unknown heads must not inherit these bounds. The values
+    describe specified operating conditions, not an invalid-reading bound.
+    """
+    try:
+        wavelength = float(wavelength_nm)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (specified_power_floor_mw(head_id) is None or not math.isfinite(wavelength)
+            or not 1200 <= wavelength <= 1600):
+        return None
+    return 5e-8, 0.04
 
 
 class HPRangeUnavailable(RuntimeError):
@@ -19,6 +59,13 @@ class HPRangeUnavailable(RuntimeError):
         self.actual_range_dbm = actual_range_dbm
         super().__init__(f"HP 8152A did not select {requested_range_dbm} dBm; "
                          f"it reports {actual_range_dbm} dBm")
+
+
+class HPInvalidPowerReading(ValueError):
+    """A completed measurement returned the known unavailable sentinel."""
+
+    measurement_retryable = True
+    restore_failed = False
 
 
 def validate_stream_rate(value):
@@ -249,6 +296,66 @@ class HP8152A:
         """Return None for the meter's out-of-range sentinel, otherwise dBm."""
         power = self._read_value(timeout_s)
         return None if power <= -900 else power
+
+    def read_mw(self, timeout_s=10):
+        """Read signed linear power in mW, preserving zero and offset noise.
+
+        The HP 8152A command set defines U0 as dBm and U1 as Watts (also
+        reproduced in the HP 8153A Operating and Programming Manual, appendix
+        H, HP 8152A compatibility, page H-6). A completed U1 reading is in W;
+        it therefore needs a factor of 1000 here, not a logarithmic conversion.
+
+        Unit selection, triggering and restoration share the I/O lock. A true
+        instrument sentinel remains invalid; it is never converted to zero.
+        The caller must assess signed near-zero samples against its measured
+        noise before claiming a physical optical minimum.
+        """
+        with self._io_lock:
+            if not self.connected:
+                raise RuntimeError("Connect the HP 8152A before reading power")
+            previous = self.instrument.query("U?").strip()
+            if previous not in ("0", "1", "2"):
+                raise ValueError(f"HP 8152A returned unsupported power units: {previous!r}")
+            changed = previous != "1"
+            primary_error = None
+            try:
+                if changed:
+                    self.instrument.write("U1")
+                watts = self._read_value_unlocked(timeout_s)
+                if watts <= -900:
+                    raise HPInvalidPowerReading("HP 8152A reports an invalid or out-of-range linear reading")
+                milliwatts = watts * 1000.0
+                if not math.isfinite(milliwatts):
+                    raise ValueError("HP 8152A returned an invalid linear power reading")
+                return milliwatts
+            except BaseException as error:
+                primary_error = error
+                raise
+            finally:
+                if changed:
+                    try:
+                        self.instrument.write(f"U{previous}")
+                    except BaseException as restore_error:
+                        if primary_error is None:
+                            raise
+                        if isinstance(primary_error, HPInvalidPowerReading):
+                            primary_error.restore_failed = True
+                            primary_error.measurement_retryable = False
+                        primary_error.add_note(f"Could not restore HP power units: {restore_error}")
+
+    def read_mw_or_none(self, timeout_s=10):
+        """Return None only for a known sentinel, preserving all other errors.
+
+        A failed unit restoration remains an error, even when the measurement
+        itself was unavailable. In particular, parsing, I/O and non-finite-data
+        failures do not become artificial darkness or retryable None values.
+        """
+        try:
+            return self.read_mw(timeout_s)
+        except HPInvalidPowerReading as error:
+            if error.restore_failed:
+                raise
+            return None
 
     def read_dbm_autorange_then_restore(self, channel, fixed_range_dbm, settle_s=0.3):
         """Measure a weak point with HP autoranging, then restore the BNC range."""

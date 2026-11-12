@@ -6,8 +6,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from types import SimpleNamespace
 
+from benes.core.heater_circuit import HeaterCircuit
 from benes.core.heater_setup import (BREAK_CURRENT_DENSITY, SAFE_CURRENT_DENSITY, load_heater_csv,
                                      voltage_limit)
+from benes.hardware.voltage_controller import OFFCHIP_KEYS
 from benes.gui.theme import BG, TEXT, ZERO_VOLT_COLOR
 from benes.gui.widgets import ScrollableFrame, fit_to_screen
 from benes.hardware.power_meter import RANGE_TRACKING_OFF
@@ -104,6 +106,43 @@ class MappingMixin:
             import_status.set(f"Imported {len(devices)} devices from {Path(path).name}. Unassigned rows were "
                               "filled in file order; check the Device column, then Save.")
 
+        def import_circuit():
+            current = self.controller.heater_circuit_path()
+            path = filedialog.askopenfilename(
+                parent=dialog, title="Import heater ground circuit (GDS_heater .cir)",
+                initialdir=str(current.parent if current.parent.exists() else app_dir()),
+                filetypes=[("SPICE netlists", "*.cir"), ("All files", "*.*")])
+            if not path:
+                return
+            try:
+                # Load it with the Device column as it is now, so a mismatch shows here and not mid-run.
+                devices = {name: device_vars[name].get() or self.controller.heater_device(name)
+                           for name in self.network.switches}
+                missing = sorted(name for name, device in devices.items() if not device)
+                if missing:
+                    raise ValueError(f"Assign a device to {missing[0]} first")
+                values = {key: float(offchip_vars[key].get() or 0) for key in OFFCHIP_KEYS}
+                circuit = HeaterCircuit(path, devices, values["lead"], values["pad"], values["common"])
+                self.controller.set_heater_circuit(path)
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Could not import heater circuit", str(error), parent=dialog)
+                return
+            circuit_status.set(circuit_text())
+            # A heater alone should see the pad-to-pad resistance in the R total column.
+            totals = {name: optional_float(total_vars[name].get()) for name in self.network.switches}
+            checked = [name for name, total in totals.items() if total]
+            text = f"Using {Path(path).name}."
+            if checked:
+                worst = max(checked, key=lambda name: abs(circuit.pad_resistance(name) - totals[name]))
+                text += (f" Largest pad-to-pad difference: {worst} {circuit.pad_resistance(worst):.1f} Ω in the "
+                         f"circuit, {totals[worst]:g} Ω in R total.")
+            import_status.set(text)
+
+        def circuit_text():
+            path = self.controller.heater_circuit_path()
+            default = "" if self.controller.settings["heater_circuit"] else " (default)"
+            return f"Ground circuit: {path.name}{default}" + ("" if path.exists() else " — file not found")
+
         def forget_calibration(names, state=None):
             try:
                 self.controller.clear_calibration(names, state)
@@ -181,6 +220,7 @@ class MappingMixin:
                                      "j_per_v": density_vars[name].get(), "device": device_vars[name].get()}
                      for name in self.network.switches if mapping[name] is not None},
                     default_resistance_var.get())
+                self.controller.set_offchip_resistances(*(offchip_vars[key].get() for key in OFFCHIP_KEYS))
                 # The limits may have changed, so earlier approvals no longer apply.
                 self._approved_over_safe.clear()
             except ValueError as error:
@@ -197,21 +237,35 @@ class MappingMixin:
         default_resistance_var = tk.StringVar(value="" if default_resistance is None else f"{default_resistance:g}")
         default_row = ttk.Frame(body)
         default_row.grid(row=3 + len(self.network.switches), column=0, columnspan=11, sticky="w", pady=(12, 0))
-        ttk.Button(default_row, text="Import heater CSV...", command=import_heaters).pack(side="left", padx=(0, 16))
+        ttk.Button(default_row, text="Import heater CSV...", command=import_heaters).pack(side="left", padx=(0, 8))
+        ttk.Button(default_row, text="Import ground circuit (.cir)...", command=import_circuit).pack(
+            side="left", padx=(0, 8))
+        circuit_status = tk.StringVar(value=circuit_text())
+        ttk.Label(default_row, textvariable=circuit_status, foreground="#9baec6").pack(side="left", padx=(0, 16))
         ttk.Label(default_row, text="Default R [Ω]").pack(side="left")
         ttk.Entry(default_row, textvariable=default_resistance_var, width=8).pack(side="left", padx=(8, 12))
         ttk.Label(default_row, text="Used as R heater and R total for pins with a blank R heater.",
                   foreground="#9baec6").pack(side="left")
+        offchip_row = ttk.Frame(body)
+        offchip_row.grid(row=4 + len(self.network.switches), column=0, columnspan=11, sticky="w", pady=(6, 0))
+        offchip = self.controller.settings["offchip_ohm"]
+        offchip_vars = {key: tk.StringVar(value=f"{offchip[key]:g}") for key in OFFCHIP_KEYS}
+        ttk.Label(offchip_row, text="Off-chip R [Ω]:").pack(side="left", padx=(0, 8))
+        for key, label in zip(OFFCHIP_KEYS, ("each + lead", "each ground pad", "shared return to DAC GND")):
+            ttk.Label(offchip_row, text=label).pack(side="left")
+            ttk.Entry(offchip_row, textvariable=offchip_vars[key], width=6).pack(side="left", padx=(6, 14))
+        ttk.Label(offchip_row, text="The netlist ends at the pads; these complete the path to the DAC board.",
+                  foreground="#9baec6").pack(side="left")
         import_status = tk.StringVar(value="")
         ttk.Label(body, textvariable=import_status, foreground=ZERO_VOLT_COLOR, wraplength=900).grid(
-            row=4 + len(self.network.switches), column=0, columnspan=11, sticky="w", pady=(6, 0))
+            row=5 + len(self.network.switches), column=0, columnspan=11, sticky="w", pady=(6, 0))
         ttk.Label(body, foreground="#9baec6", wraplength=900, text=(
             "Current I = V / R total; the power axis is the heater power I²·R heater. Max V is where the peak "
             f"current density in the heater reaches the safe {SAFE_CURRENT_DENSITY:g} mA/µm² "
             f"or break {BREAK_CURRENT_DENSITY:g} mA/µm² limit; the currents at those voltages are in brackets. "
             "Voltages above the safe limit need confirmation; the break limit is never sent. "
             "Amber: a saved voltage exceeds the safe limit. Red: it reaches the break limit."
-        )).grid(row=5 + len(self.network.switches), column=0, columnspan=11, sticky="w", pady=(6, 0))
+        )).grid(row=6 + len(self.network.switches), column=0, columnspan=11, sticky="w", pady=(6, 0))
         for name in self.network.switches:
             update_limits(name)
         default_resistance_var.trace_add("write", lambda *args: [update_limits(n) for n in self.network.switches])

@@ -2,6 +2,7 @@
 
 from collections import deque
 import math
+from pathlib import Path
 import socket
 from queue import Empty, Full, Queue
 import threading
@@ -15,6 +16,12 @@ from benes.hardware import osa
 from benes.hardware.hp8152a import RANGES_DBM, validate_stream_rate
 from benes.hardware.osa_output_switch import JDSU_CHANNELS, OUTPUTS, fiber_number
 from benes.hardware.power_meter import RANGE_TRACKING_LABELS, RANGE_TRACKING_OFF
+from benes.measurements.toggle_transient import (DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_WIDTH_HZ, draw_toggle,
+                                                 export_figure, notched_result, plan_levels,
+                                                 run_toggle_transient, save_toggle_transient,
+                                                 scan_folder, summarize, switch_folder_name,
+                                                 write_scan_summary)
+from benes.paths import app_dir
 
 
 # (key, label) of every instrument tried by "Connect all", in connection order.
@@ -78,9 +85,11 @@ class HardwareMixin:
         ttk.Entry(osa_controls, textvariable=self.osa_port_var, width=6).pack(side="left")
         ttk.Label(osa_controls, text="Sweeps per reading").pack(side="left", padx=(10, 4))
         ttk.Entry(osa_controls, textvariable=self.osa_sweeps_var, width=4).pack(side="left")
-        ttk.Combobox(osa_controls, textvariable=self.osa_plot_mode, values=("Overlay", "New window"), state="readonly", width=11).pack(side="left", padx=10)
-        self.osa_button = ttk.Button(osa_controls, text="Read trace", style="Accent.TButton", command=self.read_spectrum)
-        self.osa_button.pack(side="left", padx=8)
+        ttk.Label(osa_controls, text="Evaluate Configuration in Routing performs the routed OSA measurement.",
+                  foreground="#9baec6").pack(side="left", padx=(18, 0))
+        # Shared busy state for OSA routines; the duplicate manual trace action
+        # is deliberately not displayed.
+        self.osa_button = ttk.Button(osa_controls)
 
         acquisition = ttk.LabelFrame(osa_page, text="OSA acquisition settings", padding=(18, 12))
         acquisition.pack(fill="x", pady=(12, 0))
@@ -124,22 +133,15 @@ class HardwareMixin:
 
         osa_router = ttk.LabelFrame(osa_page, text="OSA output switch", padding=(18, 12))
         osa_router.pack(fill="x", pady=(12, 0))
-        ttk.Label(osa_router, text="Selecting an output routes the JDSU switch so the OSA samples it.",
+        ttk.Label(osa_router, text="Measurement routines select and verify the JDSU channel automatically.",
                   foreground="#9baec6").grid(
-            row=0, column=0, columnspan=5, sticky="w")
-        ttk.Label(osa_router, text="Output").grid(row=1, column=0, sticky="w", pady=(10, 0))
-        ttk.Combobox(osa_router, textvariable=self.osa_switch_output_var, values=tuple(map(str, range(1, 7))),
-                     state="readonly", width=6).grid(row=1, column=1, sticky="w", padx=(6, 12), pady=(10, 0))
-        self.osa_port_read_button = ttk.Button(osa_router, text="Route + read", style="Accent.TButton",
-                                               command=self.read_selected_osa_output)
-        self.osa_port_read_button.grid(row=1, column=2, sticky="w", pady=(10, 0))
-        self.osa_all_outputs_button = ttk.Button(osa_router, text="Read all outputs", command=self.read_all_osa_outputs)
-        self.osa_all_outputs_button.grid(row=1, column=3, sticky="w", padx=(6, 0), pady=(10, 0))
+            row=0, column=0, columnspan=2, sticky="w")
+        self.osa_port_read_button = ttk.Button(osa_router)
+        self.osa_all_outputs_button = ttk.Button(osa_router)
         ttk.Button(osa_router, text="Selector setup…", command=self.show_osa_output_switch_setup).grid(
-            row=1, column=4, sticky="w", padx=(12, 0), pady=(10, 0))
+            row=1, column=0, sticky="w", pady=(10, 0))
         ttk.Label(osa_router, textvariable=self.osa_switch_status_var, wraplength=650).grid(
-            row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
-        self.osa_switch_output_var.trace_add("write", lambda *_: self.osa_output_chosen(self.osa_switch_output_var))
+            row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         arduino = ttk.LabelFrame(meter_page, text="Arduino power meter", padding=(18, 12))
         arduino.pack(fill="x")
@@ -157,8 +159,7 @@ class HardwareMixin:
         ttk.Entry(arduino, textvariable=self.arduino_offset_var, width=8).grid(row=1, column=3, sticky="w", padx=(4, 12), pady=(10, 0))
         ttk.Label(arduino, text="Unit").grid(row=1, column=4, sticky="w", pady=(10, 0))
         ttk.Entry(arduino, textvariable=self.arduino_unit_var, width=14).grid(row=1, column=5, sticky="w", padx=(4, 12), pady=(10, 0))
-        self.read_power_button = ttk.Button(arduino, text="Read current power", command=self.read_current_power)
-        self.read_power_button.grid(row=1, column=6, sticky="w", pady=(10, 0))
+        self.read_power_button = ttk.Button(arduino)
         ttk.Label(arduino, text="Stream").grid(row=2, column=0, sticky="w", pady=(10, 0))
         ttk.Combobox(arduino, textvariable=self.arduino_stream_var, values=("raw", "legacy", "dual"),
                      state="readonly", width=10).grid(row=2, column=1, sticky="w", pady=(10, 0))
@@ -178,10 +179,290 @@ class HardwareMixin:
                   wraplength=520).grid(row=3, column=5, columnspan=3, sticky="w", pady=(8, 0))
         ttk.Label(arduino, text="The Arduino jump flag is a hint; only a matching decade-sized change in stable samples is corrected.",
                   wraplength=520).grid(row=4, column=0, columnspan=8, sticky="w", pady=(8, 0))
-        ttk.Label(arduino, textvariable=self.power_reading_var, font=("Segoe UI", 10, "bold")).grid(
-            row=5, column=0, columnspan=8, sticky="w", pady=(12, 0))
+        ttk.Label(arduino, text="The selected power-meter reading is shown in yellow at the top of every tab.",
+                  foreground="#9baec6").grid(row=5, column=0, columnspan=8, sticky="w", pady=(12, 0))
 
+        self.build_toggle_transient(meter_page)
         self.build_hp_meter_page(hp_page)
+
+    def build_toggle_transient(self, page):
+        """Toggle heaters as a square wave while streaming the Arduino, and average the edges."""
+        box = ttk.LabelFrame(page, text="Heater toggle transient", padding=(18, 12))
+        box.pack(fill="both", expand=True, pady=(12, 0))
+        controls = ttk.Frame(box)
+        controls.pack(side="left", fill="y")
+        self.toggle_output_var = tk.StringVar(value="Keep current")
+        self.toggle_low_var = tk.StringVar(value="0")
+        self.toggle_high_var = tk.StringVar(value="")
+        self.toggle_half_ms_var = tk.StringVar(value="50")
+        self.toggle_cycles_var = tk.StringVar(value="200")
+        # One period of the ~41.7 Hz vibration line, so every edge lands at a random vibration phase.
+        self.toggle_jitter_ms_var = tk.StringVar(value="24")
+        self.toggle_notch_var = tk.BooleanVar(value=False)
+        self.toggle_notch_hz_var = tk.StringVar(value=", ".join(f"{value:g}" for value in DEFAULT_NOTCH_HZ))
+        self.toggle_latency_ms_var = tk.StringVar(value="1.0")
+        self.toggle_self_tau_ms_var = tk.StringVar(value="0.5")
+        self.toggle_xt_tau_ms_var = tk.StringVar(value="1.0")
+        self.toggle_last_result = None
+        self.toggle_status_var = tk.StringVar(
+            value="Streams the raw Arduino while the selected switches toggle together, then averages every edge.")
+        self.toggle_stop = None
+        self.toggle_test_running = False
+        ttk.Label(controls, text="Output (JDSU)").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(controls, textvariable=self.toggle_output_var, state="readonly", width=12,
+                     values=("Keep current",) + tuple(map(str, OUTPUTS))).grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Label(controls, text="Switches to toggle").grid(row=1, column=0, sticky="nw", pady=(6, 0))
+        self.toggle_switch_list = tk.Listbox(controls, selectmode="extended", exportselection=False,
+                                             height=8, width=12)
+        for name in self.network.switches:
+            self.toggle_switch_list.insert("end", name)
+        self.toggle_switch_list.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        for row, (label, variable) in enumerate((("Low [V]", self.toggle_low_var),
+                                                 ("High [V] (blank = bar cal.)", self.toggle_high_var),
+                                                 ("Half-period [ms]", self.toggle_half_ms_var),
+                                                 ("Cycles", self.toggle_cycles_var),
+                                                 ("Random extra delay [ms]", self.toggle_jitter_ms_var),
+                                                 ("Marker: edge latency [ms]", self.toggle_latency_ms_var),
+                                                 ("Marker: self-heating τ [ms]", self.toggle_self_tau_ms_var),
+                                                 ("Marker: crosstalk τ [ms]", self.toggle_xt_tau_ms_var)), start=2):
+            ttk.Label(controls, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Entry(controls, textvariable=variable, width=10).grid(row=row, column=1, sticky="w", pady=2)
+        for variable in (self.toggle_latency_ms_var, self.toggle_self_tau_ms_var, self.toggle_xt_tau_ms_var):
+            variable.trace_add("write", lambda *_: self.plot_toggle_transient(self.toggle_last_result))
+        ttk.Checkbutton(controls, text="Notch vibration [Hz]", variable=self.toggle_notch_var,
+                        command=lambda: self.plot_toggle_transient(self.toggle_last_result)).grid(
+            row=10, column=0, sticky="w", pady=2)
+        notch_entry = ttk.Entry(controls, textvariable=self.toggle_notch_hz_var, width=16)
+        notch_entry.grid(row=10, column=1, sticky="w", pady=2)
+        notch_entry.bind("<Return>", lambda _event: self.plot_toggle_transient(self.toggle_last_result))
+        notch_entry.bind("<FocusOut>", lambda _event: self.plot_toggle_transient(self.toggle_last_result))
+        buttons = ttk.Frame(controls)
+        buttons.grid(row=11, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.toggle_start_button = ttk.Button(buttons, text="Toggle together", style="Accent.TButton",
+                                              command=lambda: self.start_toggle_transient(scan=False))
+        self.toggle_start_button.pack(side="left")
+        self.toggle_scan_button = ttk.Button(buttons, text="Aggressor scan (each alone)",
+                                             command=lambda: self.start_toggle_transient(scan=True))
+        self.toggle_scan_button.pack(side="left", padx=(6, 0))
+        self.toggle_stop_button = ttk.Button(buttons, text="Stop", state="disabled",
+                                             command=self.stop_toggle_transient)
+        self.toggle_stop_button.pack(side="left", padx=6)
+        ttk.Label(controls, textvariable=self.toggle_status_var, wraplength=260, foreground="#9baec6").grid(
+            row=12, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Label(controls, text="Use a fixed HP range. t = 0 is the PC write; USB and board latency add "
+                                 "about 1 ms of delay and jitter before the real edge. Markers are expectations "
+                                 "drawn on the plot, not fits. Each level lasts the half-period plus a random 0…delay, so "
+                                 "vibration locked to the toggle averages out (≥ 24 ms covers the 41.7 Hz line). "
+                                 "The notch only affects plots: saved traces stay raw, and scans also get an "
+                                 "overlay_notch.png. Data and figures go to the dataset's aggressor_toggle folder "
+                                 "(Results/Toggle_transient without a dataset).",
+                  wraplength=260, foreground="#9baec6").grid(row=13, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        self.toggle_canvas = None
+        try:
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+            from matplotlib.figure import Figure
+        except ImportError:
+            ttk.Label(box, text="Install matplotlib to plot the edges; results are still saved.").pack(side="left")
+            return
+        figure = Figure(figsize=(11, 4), dpi=100)
+        self.toggle_axes = figure.subplots(1, 3)
+        figure.tight_layout()
+        self.toggle_canvas = FigureCanvasTkAgg(figure, master=box)
+        self.toggle_canvas.get_tk_widget().pack(side="left", fill="both", expand=True, padx=(12, 0))
+
+    def toggle_dataset_root(self):
+        """The initialized dataset folder from the Dataset tab, or None."""
+        variable = getattr(self, "dataset_folder_var", None)
+        value = variable.get().strip() if variable is not None else ""
+        return Path(value) if value and (Path(value) / "benes_dataset.json").is_file() else None
+
+    def start_toggle_transient(self, scan=False):
+        """Toggle the selected switches together, or (scan) each one alone in turn."""
+        try:
+            if self.measurement_busy() or self.toggle_test_running:
+                raise RuntimeError("Wait for the current measurement to finish")
+            if not self.controller.connected:
+                raise RuntimeError("Connect the voltage board first")
+            if not self.power_meter.connected or self.power_meter.settings["stream_format"] != "raw":
+                raise RuntimeError("Connect the Arduino with the raw optical stream first")
+            names = [self.toggle_switch_list.get(index) for index in self.toggle_switch_list.curselection()]
+            lows, highs = plan_levels(names, self.toggle_low_var.get(), self.toggle_high_var.get(),
+                                      self.controller.settings["calibration"])
+            half_s = float(self.toggle_half_ms_var.get()) / 1000
+            cycles = int(self.toggle_cycles_var.get())
+            jitter_s = float(self.toggle_jitter_ms_var.get() or 0) / 1000
+            if not math.isfinite(jitter_s) or not 0 <= jitter_s <= 5:
+                raise ValueError("Random extra delay must be between 0 and 5000 ms")
+            notch = self.toggle_notch()
+            markers = self.toggle_markers_ms()
+            if markers is not None:
+                latency, _self_tau, crosstalk_tau = markers
+                needed_ms = latency + 5 * crosstalk_tau
+                if half_s * 1000 < needed_ms and not messagebox.askyesno(
+                        "Short half-period",
+                        f"A {crosstalk_tau:g} ms crosstalk needs about {needed_ms:g} ms after each write "
+                        f"(latency + 5τ) to settle, but each level lasts {half_s * 1000:g} ms. The slow part "
+                        "will be cut off and the next edge's baseline will still be moving.\n\nRun anyway?",
+                        parent=self):
+                    return
+            output = self.toggle_output_var.get()
+            output = None if output == "Keep current" else int(output)
+            if output is not None and not self.osa_output_switch.connected:
+                raise RuntimeError("Connect the JDSU output switch, or choose Keep current")
+            self.confirm_voltage_sweep(sorted(set(lows.values()) | set(highs.values())), names=names)
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror("Toggle transient", str(error), parent=self)
+            return
+        groups = [[name] for name in names] if scan else [names]
+        dataset_root = self.toggle_dataset_root()
+        context = {
+            "output": output if output is not None else self.osa_output_switch.routed_output,
+            "switch_states": {name: ("cross" if crossed else "bar") for name, crossed in self.network.states.items()},
+            "applied_voltages": dict(self.controller.applied_voltages),
+            "markers_ms": None if markers is None else dict(zip(("latency", "self_tau", "crosstalk_tau"), markers)),
+            "mode": "aggressor_scan" if scan else "toggle_together",
+            "jitter_ms": jitter_s * 1000,
+        }
+        self.toggle_test_running = True
+        self.toggle_stop = threading.Event()
+        for button in (self.toggle_start_button, self.toggle_scan_button):
+            button.configure(state="disabled")
+        self.toggle_stop_button.configure(state="normal")
+        run_s = half_s * (2 * cycles + 1) + cycles * jitter_s
+        total_s = run_s * len(groups)
+        self.toggle_status_var.set(f"{'Scanning' if scan else 'Toggling'} {', '.join(names)} for {total_s:.1f} s...")
+        self.begin_activity("toggle_transient", "Heater toggle transient...", total=total_s)
+        stop = self.toggle_stop
+
+        def worker():
+            folder = error = None
+            results, rows = [], []
+            try:
+                if output is not None:
+                    self.osa_output_switch.select_output(output)
+                kind = "aggressor_scan" if scan else "toggle_" + "-".join(map(switch_folder_name, names))
+                folder = scan_folder(dataset_root, app_dir() / "Results", kind, context["output"])
+                for number, group in enumerate(groups):
+                    if stop.is_set():
+                        break
+                    label = "+".join(group)
+                    done_before = number * run_s
+
+                    def progress(elapsed, samples, label=label, done_before=done_before):
+                        self.after(0, lambda: self.update_activity(
+                            "toggle_transient", done=done_before + elapsed,
+                            detail=f"Toggle {label}: {elapsed:.1f}/{run_s:.1f} s, {samples:,} samples"))
+
+                    target = folder / switch_folder_name(label) if scan else folder
+                    row = {"aggressor": label, "low_v": lows[group[0]], "high_v": highs[group[0]],
+                           "folder": target.name}
+                    try:
+                        result = run_toggle_transient(
+                            self.power_meter, self.controller, {name: lows[name] for name in group},
+                            {name: highs[name] for name in group}, half_s, cycles, stop=stop, progress=progress,
+                            jitter_s=jitter_s)
+                    except Exception as failure:
+                        if not scan:
+                            raise
+                        row["error"] = str(failure)
+                        rows.append(row)
+                        continue
+                    save_toggle_transient(result, target, {**context, "aggressors": group})
+                    title = (f"Aggressor {label} · output {context['output']} · "
+                             f"{lows[group[0]]:g}↔{highs[group[0]]:g} V · half-period {half_s * 1000:g} ms")
+                    if jitter_s:
+                        title += f" + 0…{jitter_s * 1000:g} ms random"
+                    export_figure(result, target / "toggle_edges.png", markers, title)
+                    if notch is not None:
+                        filtered = notched_result(result, *notch)
+                        applied = ", ".join(f"{value:g}" for value in filtered["notch"]["freqs_hz"]) or "none"
+                        export_figure(filtered, target / "toggle_edges_notch.png", markers,
+                                      f"{title} · notch {applied} Hz")
+                    row.update(summarize(result), rising_edges=result["rising"]["count"],
+                               falling_edges=result["falling"]["count"], jump_flags=len(result["jump_indices"]))
+                    rows.append(row)
+                    results.append((label, result))
+                if scan:
+                    write_scan_summary(folder, rows, markers, notch=notch)
+            except Exception as failure:
+                error = str(failure)
+            self.after(0, lambda: self.finish_toggle_transient(results, rows, folder, error, dataset_root))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def stop_toggle_transient(self):
+        if self.toggle_stop is not None:
+            self.toggle_stop.set()
+            self.toggle_stop_button.configure(state="disabled")
+            self.toggle_status_var.set("Stopping; the switches return to their previous voltages...")
+
+    def finish_toggle_transient(self, results, rows, folder, error, dataset_root=None):
+        self.toggle_test_running = False
+        self.toggle_stop = None
+        for button in (self.toggle_start_button, self.toggle_scan_button):
+            button.configure(state="normal")
+        self.toggle_stop_button.configure(state="disabled")
+        failed = [row for row in rows if row.get("error")]
+        if error or not results:
+            message = error or "; ".join(f"{row['aggressor']}: {row['error']}" for row in failed) or "Stopped"
+            self.finish_activity("toggle_transient", "Heater toggle transient failed")
+            self.toggle_status_var.set(f"Failed: {message}" + (f". Partial results: {folder}" if folder else ""))
+            if error or failed:
+                messagebox.showerror("Toggle transient", message, parent=self)
+            return
+        label, result = results[-1]
+        period_us = result["sample_period_s"] * 1e6
+        detail = (f"{len(results)} run(s); last ({label}): {len(result['values']):,} samples at {period_us:.1f} µs, "
+                  f"{result['rising']['count']} rising / {result['falling']['count']} falling edges")
+        jumps = sum(row.get("jump_flags") or 0 for row in rows)
+        if jumps:
+            detail += f"; {jumps} jump flags (HP range changes?)"
+        if failed:
+            detail += f"; failed: {', '.join(row['aggressor'] for row in failed)}"
+        where = "dataset" if dataset_root is not None else "Results (no initialized dataset)"
+        self.toggle_status_var.set(f"{detail}. Saved to {where}: {folder}")
+        self.finish_activity("toggle_transient", f"Heater toggle transient: {detail}")
+        self.toggle_last_result = result
+        self.toggle_last_label = label
+        self.plot_toggle_transient(result)
+
+    def toggle_markers_ms(self):
+        """(latency, self-heating τ, crosstalk τ) in ms, or None while a field is not a valid number."""
+        try:
+            values = tuple(float(variable.get()) for variable in (
+                self.toggle_latency_ms_var, self.toggle_self_tau_ms_var, self.toggle_xt_tau_ms_var))
+        except ValueError:
+            return None
+        return values if all(math.isfinite(value) and value >= 0 for value in values) else None
+
+    def toggle_notch(self):
+        """(frequencies, width) when the notch box is ticked; raises ValueError on a bad list."""
+        if not self.toggle_notch_var.get():
+            return None
+        text = self.toggle_notch_hz_var.get().replace(";", ",")
+        freqs = tuple(float(part) for part in text.replace(" ", ",").split(",") if part.strip())
+        if not freqs or not all(math.isfinite(value) and value > 0 for value in freqs):
+            raise ValueError("Notch frequencies must be positive numbers, e.g. 41.75, 83.5, 167")
+        return freqs, DEFAULT_NOTCH_WIDTH_HZ
+
+    def plot_toggle_transient(self, result):
+        if self.toggle_canvas is None or result is None:
+            return
+        title = getattr(self, "toggle_last_label", None)
+        try:
+            notch = self.toggle_notch()
+        except ValueError:
+            notch = None
+        if notch is not None:
+            result = notched_result(result, *notch)
+            applied = ", ".join(f"{value:g}" for value in result["notch"]["freqs_hz"]) or "none"
+            title = f"{title or ''} · notch {applied} Hz".strip(" ·")
+            if result["notch"]["skipped_hz"]:
+                title += f" (skipped {', '.join(f'{value:g}' for value in result['notch']['skipped_hz'])}: toggle harmonic)"
+        draw_toggle(self.toggle_axes, result, self.toggle_markers_ms(), colors={"rise": ACCENT}, title=title)
+        self.toggle_canvas.figure.tight_layout()
+        self.toggle_canvas.draw_idle()
 
     def build_hp_meter_page(self, page):
         controls = ttk.LabelFrame(page, text="HP 8152A optical power meter", padding=(18, 12))
@@ -304,6 +585,7 @@ class HardwareMixin:
             messagebox.showerror("HP 8152A connection failed", error, parent=self)
         else:
             self.hp_connection_status_var.set(f"HP 8152A connected on {options['resource']}")
+        self.refresh_global_detector_status()
 
     def disconnect_hp_meter(self):
         if self.hp_meter_busy or self.hp_meter_session is None:
@@ -334,6 +616,7 @@ class HardwareMixin:
                                           f"HP 8152A disconnect failed: {error}")
         if error:
             messagebox.showerror("HP 8152A disconnect failed", error, parent=self)
+        self.refresh_global_detector_status()
 
     def test_hp_low_range(self):
         """Diagnose the HP fixed range remotely with the selected meter channel."""
@@ -631,12 +914,14 @@ class HardwareMixin:
             messagebox.showerror("Arduino connection failed", str(error), parent=self)
             return
         self.power_reading_var.set(f"Arduino connected on {self.power_meter.settings['port']}")
+        self.refresh_global_detector_status()
 
     def disconnect_power_meter(self):
         self.power_meter.disconnect()
         self.bnc_reference = None
         self._approved_unsafe_voltages.clear()
         self.power_reading_var.set("Arduino disconnected")
+        self.refresh_global_detector_status()
 
     def osa_switch_channel_map(self):
         return {str(output): variable.get() for output, variable in self.osa_switch_channel_vars.items()}
@@ -655,6 +940,10 @@ class HardwareMixin:
     def set_device_status(self, key, text, ok=None):
         self.device_status_labels[key].configure(
             text=text, foreground="#9baec6" if ok is None else DEVICE_OK_COLOR if ok else DEVICE_FAIL_COLOR)
+        if key == "osa":
+            self.osa_connected = bool(ok)
+        if hasattr(self, "global_detector_status"):
+            self.refresh_global_detector_status()
 
     def prepare_board(self):
         if self.controller.connected:
@@ -761,6 +1050,7 @@ class HardwareMixin:
                 self.set_device_status(key, "connected", True)
             elif not connected and text.startswith("connected"):
                 self.set_device_status(key, "disconnected")
+        self.refresh_global_detector_status()
 
     def device_connected_now(self, key):
         return {"board": self.controller.connected, "arduino": self.power_meter.connected,
@@ -822,11 +1112,13 @@ class HardwareMixin:
 
     def finish_device_connections(self, failures):
         self._connecting_devices = False
+        # Routed only now: the other devices share the GPIB bus while connecting.
+        if self.osa_output_switch.connected and self.osa_output_switch.routed_output is None:
+            self.route_shown_osa_output()
         self.connect_all_button.configure(state="normal")
         self.finish_activity("devices", "Devices connected" if not failures else
                              f"{len(failures)} device(s) not connected: "
                              + ", ".join(label for label, _ in failures))
-        self.auto_bnc_reference()
         self.report_device_failures(failures)
 
     def report_device_failures(self, failures):
@@ -847,8 +1139,24 @@ class HardwareMixin:
             # PyVISA raises its own error types for GPIB faults.
             messagebox.showerror("OSA output switch", str(error), parent=self)
             return
-        self.osa_switch_status_var.set(f"OSA output switch connected: {self.osa_output_switch.settings['resource']}")
-        self.osa_output_chosen(self.osa_switch_output_var)
+        self.osa_switch_status_var.set(
+            f"OSA output switch connected: {self.osa_output_switch.settings['resource']}. "
+            "Measurement routines choose their output automatically.")
+        self.route_shown_osa_output()
+
+    def route_shown_osa_output(self):
+        """After connecting, route the output the pickers already show.
+
+        ``connect()`` forgets the physical route, so without this the idle OSA
+        sampler has no verified output and the live header never updates.
+        """
+        try:
+            output = int(self.osa_switch_output_var.get())
+        except (TypeError, ValueError):
+            return
+        if self.measurement_busy():
+            return
+        self.route_osa_output(output)
 
     def disconnect_osa_output_switch(self):
         self.osa_output_switch.disconnect()
@@ -878,8 +1186,14 @@ class HardwareMixin:
         except ValueError as error:
             self.osa_switch_status_var.set(str(error))
             return
+        self._osa_output_route_serial += 1
         self.osa_switch_status_var.set(f"Routing output {output} (fiber {fiber_number(output)}) "
                                        f"to the OSA via JDSU channel {channel}...")
+
+        def routed():
+            self.osa_switch_status_var.set(
+                f"OSA sampling output {output} (fiber {fiber_number(output)}) via JDSU channel {channel}")
+            self.request_idle_osa_continuous()
 
         def route():
             try:
@@ -887,8 +1201,7 @@ class HardwareMixin:
             except Exception as error:
                 self.after(0, lambda error=error: self.osa_switch_status_var.set(f"OSA output switch failed: {error}"))
             else:
-                self.after(0, lambda: self.osa_switch_status_var.set(
-                    f"OSA sampling output {output} (fiber {fiber_number(output)}) via JDSU channel {channel}"))
+                self.after(0, routed)
 
         threading.Thread(target=route, daemon=True).start()
 
@@ -936,7 +1249,7 @@ class HardwareMixin:
                 row=row, column=0, sticky="w", pady=3)
             ttk.Combobox(mapping, textvariable=self.osa_switch_channel_vars[output], values=channels,
                          state="readonly", width=6).grid(row=row, column=1, sticky="w", padx=(14, 0), pady=3)
-        ttk.Label(mapping, text="Each channel can be used once; an output set to — is skipped by Read all outputs.",
+        ttk.Label(mapping, text="Each channel can be used once; an output set to — is skipped by automatic OSA scans.",
                   foreground="#9baec6", wraplength=440).grid(row=len(OUTPUTS), column=0, columnspan=2,
                                                               sticky="w", pady=(8, 0))
 
@@ -1058,13 +1371,25 @@ class HardwareMixin:
         )
 
     def apply_calibration(self):
+        """Drive the current states from the in-place model when it is on, else from the calibration table."""
+        model = self.active_in_place_model() if hasattr(self, "active_in_place_model") else None
         try:
-            self.controller.apply_calibrated_states(self.network.states)
+            if model is None:
+                self.controller.apply_calibrated_states(self.network.states)
+            else:
+                voltages = model.predict_voltages(self.heater_circuit(), self.network.states)
+                for name, voltage in voltages.items():
+                    self.controller.drive_voltage(name, voltage)
         except (OSError, RuntimeError, ValueError) as error:
             messagebox.showerror("Calibration command failed", str(error), parent=self)
             return
         self.zero_volt_switches.clear()
-        self.show_calibrated_voltages()
+        if model is None:
+            self.show_calibrated_voltages()
+            return
+        for name, voltage in voltages.items():
+            self.voltage_vars[name].set(f"{voltage:.2f}")
+        self.update_hardware_status("In-place model applied through the shared-ground circuit")
 
     def show_calibrated_voltages(self):
         for name in self.network.switches:

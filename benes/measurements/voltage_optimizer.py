@@ -179,7 +179,7 @@ def osa_line_reader(switch, read_spectrum, wavelengths, half_window_nm):
 
     ``light`` only notes the input being tuned; ``read`` takes that input's WDM line from
     the trace at the selected output, so the light leaking from one MZI is read alone.
-    Linear mW, 0 when the trace has no bins at that line.
+    Linear mW; a trace without bins at that line is rejected.
     """
     current = {"source": None, "output": None}
 
@@ -188,7 +188,7 @@ def osa_line_reader(switch, read_spectrum, wavelengths, half_window_nm):
             raise ValueError(f"Input {source + 1} has no WDM wavelength")
         current["source"] = source
 
-    def select_output(output):
+    def route_output(output):
         select_output(switch, output)
         current["output"] = output
 
@@ -196,9 +196,12 @@ def osa_line_reader(switch, read_spectrum, wavelengths, half_window_nm):
         source = current["source"]
         wave, power = read_output_spectrum(read_spectrum, current["output"])
         dbm = line_powers(wave, power, {source: wavelengths[source]}, half_window_nm)[source]
-        return 0.0 if dbm is None else 10 ** (dbm / 10)
+        if dbm is None:
+            raise ValueError(f"No OSA samples around input {source + 1}'s wavelength "
+                             f"({wavelengths[source]:g} nm); check the OSA wavelength range and line window")
+        return 10 ** (dbm / 10)
 
-    return light, select_output, read
+    return light, route_output, read
 
 
 def optimize_paths(controller, plan, read_power, *, objective=OBJECTIVE_LEAK, light=None, select_output=None,

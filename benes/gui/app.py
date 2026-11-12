@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from benes.core.network import BenesNetwork
-from benes.gui.theme import ACCENT, BG, apply_theme
+from benes.gui.theme import ACCENT, BG, OSA_COLOR, POWER_METER_COLOR, WDM_COLORS, apply_theme
 from benes.gui.widgets import ScrollableFrame
 from benes.hardware.laser_bank import LaserBank
 from benes.hardware.newport_laser import NewportLaserController, NewportPanel
@@ -15,9 +15,10 @@ from benes.hardware.osa_output_switch import OUTPUTS, OSAOutputSwitch
 from benes.hardware.power_meter import ArduinoPowerMeter, RANGE_TRACKING_LABELS
 from benes.hardware.voltage_controller import BenesVoltageController
 from benes.measurements.arduino_hp_range import DEFAULT_HIGH_ADC, DEFAULT_LOW_ADC
-from benes.measurements.wdm_comb import WDMPlan
+from benes.measurements.wdm_comb import WDMPlan, line_powers
 from benes.gui.bench import BenchMixin
-from benes.gui.calibration import DETECT_OSA, METER_HP, METER_VIA_JDSU, CalibrationMixin
+from benes.gui.calibration import (DETECT_OSA, DETECT_POWER_METER, METER_ARDUINO_HP, METER_HP, METER_NEW,
+                                   METER_VIA_JDSU, CalibrationMixin)
 from benes.gui.crosstalk import CrosstalkMixin
 from benes.gui.dataset import DatasetMixin
 from benes.gui.hardware import HardwareMixin
@@ -48,6 +49,11 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.controller.unsafe_voltage_authorizer = self.confirm_unsafe_voltage
         self.controller.current_density_authorizer = self.confirm_over_safe_current
         self.power_meter = ArduinoPowerMeter()
+        # Unlike the VISA instruments, an OSA uses a connection per read.  This
+        # remembers the latest successful readiness check or acquisition.
+        self.osa_connected = False
+        self._osa_continuous_pending = False
+        self._osa_continuous_busy = False
         self.bnc_reference = None
         self._bnc_reference_busy = False
         self.osa_output_switch = OSAOutputSwitch()
@@ -110,6 +116,9 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.osa_live_stop = None
         self.trace_count = 0
         self.osa_trace_records = []
+        # Retain the traces so edited wavelength assignments can be sampled again.
+        self.osa_sampled_output_cache = {}
+        self._osa_output_route_serial = 0
         self.osa_switch_resource_var = tk.StringVar(value=self.osa_output_switch.settings["resource"])
         self.osa_switch_settle_var = tk.StringVar(value=str(self.osa_output_switch.settings["settle_s"]))
         channel_map = self.osa_output_switch.settings["channel_map"]
@@ -134,6 +143,7 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.arduino_range_tracking_var = tk.StringVar(
             value=RANGE_TRACKING_LABELS[self.power_meter.settings["range_tracking"]])
         self.power_reading_var = tk.StringVar(value="No Arduino reading yet")
+        self.route_arduino_var = tk.StringVar(value="PM: — dBm (connect Arduino and HP)")
         try:
             hp_settings = json.loads((app_dir() / "benes_hp8152a_config.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -159,6 +169,40 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         ttk.Label(header, text="BENES LAB", foreground=ACCENT, font=("Segoe UI", 10, "bold")).pack(anchor="w")
         ttk.Label(header, text="6 × 6 photonic routing", font=("Segoe UI", 22, "bold")).pack(anchor="w")
         ttk.Label(header, text="Route · calibrate · measure", foreground="#9baec6").pack(anchor="w", pady=(2, 0))
+
+        detector_strip = ttk.Frame(self, padding=(24, 0, 24, 6))
+        detector_strip.pack(fill="x")
+        ttk.Label(detector_strip, text="Measurement detector", font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Radiobutton(detector_strip, text="OSA", value=DETECT_OSA,
+                        variable=self.detection_method_var).pack(side="left", padx=(12, 4))
+        ttk.Radiobutton(detector_strip, text="Power meter", value=DETECT_POWER_METER,
+                        variable=self.detection_method_var).pack(side="left", padx=(8, 14))
+        self.global_detector_status_var = tk.StringVar()
+        self.global_detector_status = ttk.Label(detector_strip, textvariable=self.global_detector_status_var,
+                                                foreground=OSA_COLOR)
+        self.global_detector_status.pack(side="left")
+        self.global_power_label = ttk.Label(detector_strip, textvariable=self.route_arduino_var,
+                                            foreground=POWER_METER_COLOR, font=("Segoe UI", 11, "bold"))
+        self.global_power_label.pack(side="right")
+        self.detection_method_var.trace_add(
+            "write", lambda *_: (self.refresh_global_detector_status(), self.request_idle_osa_continuous()))
+        self.detection_meter_var.trace_add("write", lambda *_: self.refresh_global_detector_status())
+        self.refresh_global_detector_status()
+
+        self.osa_samples_strip = ttk.Frame(self, padding=(24, 0, 24, 6))
+        ttk.Label(self.osa_samples_strip, text="OSA sampled power", font=("Segoe UI", 10, "bold")).pack(
+            side="left")
+        self.osa_samples_output_var = tk.StringVar(value="OSA: no output selected")
+        ttk.Label(self.osa_samples_strip, textvariable=self.osa_samples_output_var,
+                  foreground="#9baec6").pack(side="left", padx=(12, 16))
+        self.osa_sample_labels = []
+        for input_port, color in enumerate(WDM_COLORS, start=1):
+            label = ttk.Label(self.osa_samples_strip, text=f"In {input_port}: — dBm", foreground=color,
+                              font=("Segoe UI", 9, "bold"))
+            label.pack(side="left", padx=(0, 12))
+            self.osa_sample_labels.append(label)
+        self.refresh_global_detector_status()
+        self.refresh_osa_sampled_powers()
 
         self.activities = {}
         self.activity_text = tk.StringVar(value="Ready")
@@ -203,6 +247,79 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
     def set_tab_state(self, tab, state):
         self.notebook.tab(self.tab_page(tab), state=state)
 
+    def refresh_global_detector_status(self):
+        """Show the selected detector and its readiness above every notebook page."""
+        if self.detection_method_var.get() == DETECT_OSA:
+            ready = self.osa_connected
+            detail = "OSA connected" if ready else "OSA not connected"
+            color = OSA_COLOR if ready else "#ff6b6b"
+            self.global_power_label.pack_forget()
+            if hasattr(self, "osa_samples_strip") and not self.osa_samples_strip.winfo_manager():
+                self.osa_samples_strip.pack(fill="x")
+        else:
+            meter = self.detection_meter_var.get()
+            needs_arduino = meter == METER_ARDUINO_HP
+            ready = self.hp_meter_session is not None and (self.power_meter.connected if needs_arduino else True)
+            reading_ready = (self.hp_meter_session is not None if not needs_arduino else
+                             self.power_meter.connected and self.hp_meter_session is not None and
+                             self.bnc_reference is not None)
+            detail = ("Power meter connected" if ready else "Power meter not connected")
+            if ready and not reading_ready:
+                detail += " · set BNC dBm reference for the top reading"
+            color = POWER_METER_COLOR if ready else "#ff6b6b"
+            if not self.global_power_label.winfo_manager():
+                self.global_power_label.pack(side="right")
+            if hasattr(self, "osa_samples_strip"):
+                self.osa_samples_strip.pack_forget()
+        self.global_detector_status_var.set(detail)
+        self.global_detector_status.configure(foreground=color)
+
+    def record_osa_sampled_powers(self, wave, power, output):
+        """Retain one acquired trace per physical output for the sampled-power header."""
+        if output is None:
+            return
+        self.osa_sampled_output_cache[int(output)] = (list(wave), list(power))
+        self.refresh_osa_sampled_powers()
+
+    def refresh_osa_sampled_powers(self):
+        """Render the cached line powers for the OSA output selected in Routing."""
+        if not hasattr(self, "osa_sample_labels"):
+            return
+        try:
+            output = int(self.osa_output_var.get())
+        except (ValueError, TypeError):
+            output = None
+        wavelengths = {row: wavelength for row, wavelength, _ in self.wdm_routes()}
+        values = {}
+        if output is None:
+            self.osa_samples_output_var.set("OSA: no output selected")
+        else:
+            # Traces already held by the spectrum view are also valid samples.
+            if output not in self.osa_sampled_output_cache:
+                record = next((item for item in reversed(getattr(self, "osa_trace_records", ()))
+                               if item["output_port"] == output), None)
+                if record is not None:
+                    self.osa_sampled_output_cache[output] = (list(record["wave"]), list(record["power"]))
+            trace = self.osa_sampled_output_cache.get(output)
+            self.osa_samples_output_var.set(
+                f"OSA output {output}" + ("" if trace is not None else ": awaiting trace"))
+            if trace is not None:
+                try:
+                    half_window = float(self.wdm_plan.settings["half_window_nm"])
+                    values = line_powers(*trace, wavelengths, half_window)
+                except (KeyError, TypeError, ValueError):
+                    pass
+        for row, label in enumerate(self.osa_sample_labels):
+            wavelength = wavelengths.get(row)
+            value = values.get(row)
+            if wavelength is None:
+                text = f"In {row + 1}: no wavelength"
+            elif value is None:
+                text = f"In {row + 1}: — dBm"
+            else:
+                text = f"In {row + 1}: {value:.2f} dBm"
+            label.configure(text=text)
+
     def begin_activity(self, key, label, total=None):
         """Show a running job in the fixed status strip; call from the Tk thread."""
         self.activities[key] = {"label": label, "detail": label, "done": 0,
@@ -231,6 +348,8 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
             self.activity_bar.stop()
             self.activity_bar.configure(mode="determinate", maximum=1, value=1)
             self.activity_text.set(detail)
+            if hasattr(self, "request_idle_osa_continuous"):
+                self.request_idle_osa_continuous()
 
     def _render_activity(self):
         if not self.activities:

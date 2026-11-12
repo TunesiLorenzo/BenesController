@@ -32,6 +32,21 @@ class MZIFitExtremesTests(unittest.TestCase):
 
         self.assertEqual(result.cross.voltage, 3.1)
 
+    def test_trusted_fit_cannot_shift_setpoints_off_measured_extrema(self):
+        probe = SimpleNamespace(name="S4.2", input=0, output=2, bright_crossed=False)
+        readings_dbm = ((0.3, -65), (0.89, -52), (2.0, -33), (2.52, -39), (3.2, -32.5))
+        points = [SweepPoint(voltage, 10 ** (dbm / 10)) for voltage, dbm in readings_dbm]
+        fit = MZIFit(offset=0, amplitude=0.01, x_pi=2.1,
+                     phase0=math.pi, rms=0, x_unit="V²")
+
+        with patch("benes.measurements.mzi_fit.fit_mzi_response", return_value=fit):
+            result = extract_calibration(probe, points, [point.voltage ** 2 for point in points])
+
+        self.assertEqual(result.cross.voltage, 0.3)
+        self.assertEqual(result.bar.voltage, 3.2)
+        self.assertIn(result.cross, result.points)
+        self.assertIn(result.bar, result.points)
+
 
 if __name__ == "__main__":
     unittest.main()

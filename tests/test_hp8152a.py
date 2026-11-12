@@ -1,6 +1,8 @@
 import unittest
 
-from benes.hardware.hp8152a import HP8152A, HPRangeUnavailable, validate_stream_rate
+from benes.hardware.hp8152a import (HP8152A, HPInvalidPowerReading, HPRangeUnavailable,
+                                   specified_power_floor_mw, specified_power_uncertainty_mw,
+                                   validate_stream_rate)
 
 
 class FakeInstrument:
@@ -44,6 +46,26 @@ class FakeManager:
 
 
 class HP8152ATests(unittest.TestCase):
+    def test_head_lower_range_metadata_is_only_inferred_for_a_known_standard_head(self):
+        self.assertEqual(specified_power_floor_mw("HEWLETT PACKARD,81521B,2827G01846,0"), 1e-8)
+        self.assertEqual(specified_power_floor_mw("HP81521B"), 1e-8)
+        for identity in (None, "unknown", "81521BA", "HP 81524A", "81521B #001", "81521B OPT 001"):
+            with self.subTest(identity=identity):
+                self.assertIsNone(specified_power_floor_mw(identity))
+
+    def test_head_uncertainty_metadata_requires_known_head_option_and_wavelength(self):
+        identity = "HEWLETT PACKARD,81521B,2827G01846,0"
+        self.assertEqual(specified_power_uncertainty_mw(identity), (5e-8, 0.04))
+        for wavelength in (1200, 1550, 1600):
+            with self.subTest(wavelength=wavelength):
+                self.assertEqual(specified_power_uncertainty_mw(identity, wavelength), (5e-8, 0.04))
+        for wavelength in (1199.99, 1600.01, None, "unknown", float("nan"), float("inf")):
+            with self.subTest(wavelength=wavelength):
+                self.assertIsNone(specified_power_uncertainty_mw(identity, wavelength))
+        for head in (None, "unknown", "81521BA", "81524A", "81521B #001", "81521B OPT 001"):
+            with self.subTest(head=head):
+                self.assertIsNone(specified_power_uncertainty_mw(head, 1550))
+
     def test_fixed_analog_range_uses_gpib_without_triggering_power_read(self):
         class RangeInstrument(FakeInstrument):
             def write(self, command):
@@ -222,6 +244,80 @@ class HP8152ATests(unittest.TestCase):
         self.assertIsNone(meter.read_dbm_or_none())
         self.assertEqual(meter.read_dbm_or_none(), -24.0)
         meter.disconnect()
+
+    def test_linear_read_uses_watts_and_restores_dbm_units(self):
+        instrument = FakeInstrument(readings=("1.25E-6", "-30.0"))
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        meter.configure()
+        self.assertAlmostEqual(meter.read_mw(), 0.00125)
+        self.assertEqual(instrument.writes[-4:], ["U1", "CSB", "TRG", "U0"])
+        self.assertEqual(meter.read_dbm(), -30.0)
+
+    def test_linear_read_preserves_zero_and_small_signed_offset_samples(self):
+        instrument = FakeInstrument(readings=("0.0", "-2.5E-12"))
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        meter.configure()
+        self.assertEqual(meter.read_mw(), 0.0)
+        self.assertAlmostEqual(meter.read_mw(), -2.5e-9)
+
+    def test_nullable_linear_read_only_maps_the_known_sentinel_to_none(self):
+        instrument = FakeInstrument(readings=("-999.99", "-2.5E-12", "0.0", "1E-6", "oops", "nan"))
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        meter.configure()
+        self.assertIsNone(meter.read_mw_or_none())
+        self.assertAlmostEqual(meter.read_mw_or_none(), -2.5e-9)
+        self.assertEqual(meter.read_mw_or_none(), 0.0)
+        self.assertEqual(meter.read_mw_or_none(), 0.001)
+        for _ in range(2):
+            with self.assertRaises(ValueError) as raised:
+                meter.read_mw_or_none()
+            self.assertNotIsInstance(raised.exception, HPInvalidPowerReading)
+
+    def test_linear_read_does_not_change_already_linear_units(self):
+        instrument = FakeInstrument(readings=("2E-6",))
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        instrument.settings["U?"] = "1"
+        self.assertEqual(meter.read_mw(), 0.002)
+        self.assertEqual(instrument.writes, ["CSB", "TRG"])
+
+    def test_linear_read_restores_units_after_invalid_data_and_sentinel(self):
+        for response in ("oops", "-999.99", "nan"):
+            with self.subTest(response=response):
+                instrument = FakeInstrument(readings=(response,))
+                meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+                meter.connect()
+                meter.configure()
+                with self.assertRaises(ValueError):
+                    meter.read_mw()
+                self.assertEqual(instrument.writes[-1], "U0")
+
+    def test_linear_read_refuses_unrecognized_units_before_triggering(self):
+        instrument = FakeInstrument()
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        instrument.settings["U?"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "unsupported power units"):
+            meter.read_mw()
+        self.assertFalse(instrument.writes)
+
+    def test_linear_read_keeps_the_measurement_error_when_unit_restore_also_fails(self):
+        class RestoreFailure(FakeInstrument):
+            def write(self, command):
+                super().write(command)
+                if command == "U0":
+                    raise OSError("GPIB disconnected during restore")
+        instrument = RestoreFailure(readings=("-999.99",))
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        meter.configure()
+        with self.assertRaisesRegex(HPInvalidPowerReading, "out-of-range linear") as raised:
+            meter.read_mw_or_none()
+        self.assertTrue(raised.exception.restore_failed)
+        self.assertTrue(any("Could not restore HP power units" in note for note in raised.exception.__notes__))
 
 
 if __name__ == "__main__":

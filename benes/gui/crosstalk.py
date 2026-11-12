@@ -326,7 +326,11 @@ class CrosstalkMixin:
 
         def worker():
             error, stopped, folder, save_error = None, False, None, None
+            lasers_started = False
             try:
+                if setup["osa"] is not None:
+                    self.light_osa_lasers()
+                    lasers_started = True
                 detector, close = setup["open"]()
                 try:
                     run_crosstalk(self.controller, detector, self.network, plan.groups, voltages, settle_s,
@@ -342,6 +346,12 @@ class CrosstalkMixin:
                 stopped = True
             except Exception as failure:
                 error = str(failure)
+            finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception as failure:
+                        error = error or str(failure)
             if run.victims:
                 try:
                     folder = create_crosstalk_folder(app_dir(), "matrix")
@@ -687,6 +697,8 @@ class CrosstalkMixin:
                 if self.osa_button.instate(["disabled"]):
                     raise RuntimeError("Wait for the current OSA trace read to finish")
                 read_osa = self.osa_reader()
+                self.require_osa_lasers()
+                self.require_jdsu()
                 response_unit = "dBm"
             for name in names:
                 if self.controller.settings["mapping"][name] is None:
@@ -723,6 +735,8 @@ class CrosstalkMixin:
         self.crosstalk_scan_setup = setup
         if setup is not None:
             self.claim_detection(setup, True)
+        else:
+            self.claim_osa_lasers(True)
         self.begin_activity("crosstalk", f"Thermal crosstalk: scanning {len(names)} switches",
                             len(names) * len(voltages) + 1)
         self.remember_bench("crosstalk")
@@ -762,6 +776,7 @@ class CrosstalkMixin:
 
         def worker():
             error = None
+            lasers_started = False
             try:
                 if setup is not None:
                     scan_with_detector(self.controller, setup["open"], names, self.source, self.destination, voltages,
@@ -771,8 +786,9 @@ class CrosstalkMixin:
                                        lambda name, points: replace_points(name, [to_response(point)
                                                                                   for point in points]))
                 else:
-                    if self.osa_output_switch.connected:
-                        self.osa_output_switch.select_output(self.destination + 1)
+                    self.light_osa_lasers()
+                    lasers_started = True
+                    self.osa_output_switch.select_output(self.destination + 1)
 
                     def read_osa_point(voltage):
                         return spectrum_scan_point(voltage, read_osa(), wavelength, half_window_nm)
@@ -781,6 +797,12 @@ class CrosstalkMixin:
                                                read_osa_point, on_point)
             except Exception as failure:
                 error = str(failure)
+            finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception as failure:
+                        error = error or str(failure)
             self.after(0, lambda message=error: self.finish_crosstalk_scan(
                 names, data, source, response_unit, result_folder, context, message))
 
@@ -822,6 +844,8 @@ class CrosstalkMixin:
         if self.crosstalk_scan_setup is not None:
             self.claim_detection(self.crosstalk_scan_setup, False)
             self.crosstalk_scan_setup = None
+        else:
+            self.claim_osa_lasers(False)
         self.finish_activity("crosstalk", "Crosstalk scan failed" if scan_error or save_error else
                              "Crosstalk scan complete")
         self.crosstalk_button.configure(state="normal")

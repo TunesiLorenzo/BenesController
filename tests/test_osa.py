@@ -1,8 +1,9 @@
 import math
 import unittest
 
-from benes.hardware.osa import (apply_settings, distinct_laser_wavelengths, find_laser_wavelengths, read_settings,
-                                single_acquisition, validate_settings, wait_for_fresh_trace, wait_until_stopped)
+from benes.hardware.osa import (apply_settings, distinct_laser_wavelengths, ensure_continuous_acquisition,
+                                find_laser_wavelengths, read_settings, single_acquisition, validate_settings,
+                                wait_for_fresh_trace, wait_until_stopped)
 
 
 class FakeClock:
@@ -144,6 +145,21 @@ class SettingsTests(unittest.TestCase):
         session = FakeOSA(mode="0")
         apply_settings(session, "Continuous", "FULL", "AUTO", "NO", 1552.2, 1558.8)
         self.assertEqual(session.sent[-1], "KEY START")
+
+    def test_idle_continuous_mode_preserves_existing_osa_settings(self):
+        session = FakeOSA(mode="1")
+        before = dict(session.settings)
+        settings = ensure_continuous_acquisition(session)
+        self.assertEqual(settings.mode, "Continuous")
+        self.assertEqual(session.settings["MODe"], "0")
+        self.assertEqual(session.sent.count("KEY START"), 1)
+        self.assertEqual({name: value for name, value in session.settings.items() if name != "MODe"},
+                         {name: value for name, value in before.items() if name != "MODe"})
+
+    def test_idle_continuous_mode_does_not_restart_an_active_continuous_sweep(self):
+        session = FakeOSA(mode="0", status="IN_PROGRESS")
+        ensure_continuous_acquisition(session)
+        self.assertNotIn("KEY START", session.sent)
 
     def test_a_setting_the_module_rejects_is_reported(self):
         session = FakeOSA(accept=lambda command: not command.startswith("OSASetup:RESO"))

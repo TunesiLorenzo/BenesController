@@ -2,9 +2,8 @@
 
 Reads ``mzi_calibration.json`` and the ``mzi_sweeps.csv`` beside it and runs
 the current extraction (``extract_calibration``) on each sweep again, so a
-change to how extremes are picked needs no new measurement. The sweeps are
-fitted against V², which places extremes as heater power does when the
-heater resistance is constant.
+change to how extremes are picked needs no new measurement. The fit uses V²
+for analysis; setpoints come from measured optical extrema.
 
 Run with::
 
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Sequence
 
 from benes.measurements.calibration_analysis import CalibrationAnalysisError, find_calibration_files, load_calibration
-from benes.measurements.mzi_fit import SweepPoint, extract_calibration, fit_trusted
+from benes.measurements.mzi_fit import SweepPoint, extract_calibration
 from benes.measurements.mzi_probing import Probe
 
 
@@ -36,7 +35,7 @@ class Recalibration:
     bar_before: float | None
     cross: float | None
     bar: float | None
-    # "fit" when the fit placed the extremes, "raw" when the points did; else why none.
+    # "measured" when optical readings placed the extremes; else why none.
     method: str
 
 
@@ -53,7 +52,7 @@ def recalibrate(json_path: Path | str) -> list[Recalibration]:
             results.append(Recalibration(item.name, item.cross_v, item.bar_v, None, None, str(error)))
             continue
         results.append(Recalibration(item.name, item.cross_v, item.bar_v, sweep.cross.voltage, sweep.bar.voltage,
-                                     "fit" if fit_trusted(sweep.fit) else "raw"))
+                                     "measured"))
     return results
 
 

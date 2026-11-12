@@ -217,7 +217,12 @@ class OSAOutputSwitch:
             self._close_channel(channel)
             self.routed_output = output
             self.settings["selected_output"] = output
-            self.save()
+            try:
+                self.save()
+            except PermissionError:
+                # This is only a remembered UI selection. The verified physical
+                # route must remain usable when Windows blocks replacing the file.
+                pass
             if settle_s:
                 self._sleep(settle_s)
         return output

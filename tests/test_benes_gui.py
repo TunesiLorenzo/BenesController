@@ -144,7 +144,7 @@ class PathProgressTests(unittest.TestCase):
             network=network, zero_volt_switches=set(),
             voltage_vars={"S1.1": SimpleNamespace(set=lambda value: None)},
             keep_permutation_var=SimpleNamespace(get=lambda: False),
-            update_hardware_status=lambda value: None)
+            update_hardware_status=lambda value: None, apply_with_in_place_model=lambda states: False)
         self.assertTrue(BenesApp.drive_route_states(app, {"S1.1": True}, ["S1.1"]))
         self.assertEqual(sent, [("S1.1", 0.0)])
         self.assertIn("S1.1", app.zero_volt_switches)
@@ -260,6 +260,7 @@ class PathProgressTests(unittest.TestCase):
             network=network, controller=controller, zero_volt_switches=set(),
             voltage_vars={"S1.1": SimpleNamespace(set=lambda value: shown.update(S11=value))},
             refresh=lambda keep_selection: None, update_hardware_status=lambda text: None,
+            apply_with_in_place_model=lambda states: False,
         )
         network.states["S1.1"] = True
         states = []
@@ -281,6 +282,7 @@ class PathProgressTests(unittest.TestCase):
             network=network, controller=controller, zero_volt_switches=set(),
             voltage_vars={"S1.1": SimpleNamespace(set=lambda value: shown.update(S11=value))},
             refresh=lambda keep_selection: None, update_hardware_status=lambda text: None,
+            apply_with_in_place_model=lambda states: False,
         )
         BenesApp.set_switch_state(app, "S1.1", "bar")
         self.assertEqual((network.states["S1.1"], "S1.1" in app.zero_volt_switches, shown["S11"]),
@@ -294,7 +296,7 @@ class PathProgressTests(unittest.TestCase):
         self.assertEqual(sent, [("S1.1", False), ("S1.1", 0.0), ("S1.1", True)])
 
 
-class AutoBNCReferenceTests(unittest.TestCase):
+class BNCReferenceTests(unittest.TestCase):
     def reference_app(self, measure_error=None):
         from benes.gui.routing import RoutingMixin
 
@@ -323,7 +325,7 @@ class AutoBNCReferenceTests(unittest.TestCase):
             measurement_busy=lambda: False,
             configure_hp_meter=lambda meter, opts: calls.append(("hp settings", opts["range"])),
             after=lambda delay, callback, *args: callback(*args))
-        for name in ("start_bnc_reference", "finish_bnc_reference", "auto_bnc_reference", "show_reference_laser"):
+        for name in ("start_bnc_reference", "finish_bnc_reference", "show_reference_laser"):
             setattr(app, name, getattr(RoutingMixin, name).__get__(app))
 
         def measure(arduino, hp, channel, resource):
@@ -346,9 +348,9 @@ class AutoBNCReferenceTests(unittest.TestCase):
             self.addCleanup(item.stop)
         return app, calls, shown
 
-    def test_launch_reference_lights_input_1_reads_output_5_and_restores(self):
+    def test_manual_reference_lights_input_1_reads_output_5_and_restores(self):
         app, calls, shown = self.reference_app()
-        app.auto_bnc_reference()
+        app.start_bnc_reference()
         self.assertEqual(calls[:5], [("configure", "5"), ("jdsu", 5), "begin", ("light", 0),
                                      ("measure", 1, "GPIB0::23::INSTR")])
         self.assertIn("restore lasers", calls)
@@ -358,28 +360,13 @@ class AutoBNCReferenceTests(unittest.TestCase):
         self.assertIsNone(app.hp_meter_busy)
         self.assertIn("reference -35.00 dBm", shown[-1])
 
-    def test_launch_waits_for_the_newport_instead_of_reading_darkness(self):
-        app, calls, shown = self.reference_app()
-        app.newport_controller.connected = False
-        app.auto_bnc_reference()
-        self.assertEqual(calls, [])
-        self.assertIsNone(app.bnc_reference)
-        self.assertIn("Newport not connected", shown[-1])
-
     def test_a_failed_reference_still_restores_lasers_and_hp(self):
         app, calls, shown = self.reference_app(measure_error="No steady light on the HP")
-        app.auto_bnc_reference()
+        app.start_bnc_reference()
         self.assertIsNone(app.bnc_reference)
         self.assertIn("restore lasers", calls)
         self.assertIn(("hp settings", "Auto"), calls)
         self.assertIn("No steady light", shown[-1])
-
-    def test_launch_skips_the_reference_without_the_meters(self):
-        app, calls, _ = self.reference_app()
-        app.power_meter.connected = False
-        app.auto_bnc_reference()
-        self.assertEqual(calls, [])
-
 
 class RoutingClickTests(unittest.TestCase):
     def routing_app(self, newport_connected=True, jdsu_connected=True, tec=True):

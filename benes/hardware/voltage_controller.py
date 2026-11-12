@@ -5,15 +5,19 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
 
+from benes.core.heater_circuit import DEFAULT_CIRCUIT
 from benes.core.heater_setup import BREAK_CURRENT_DENSITY, SAFE_CURRENT_DENSITY, HeaterDevice, voltage_limit
 from benes.paths import app_dir, sibling_module_path
 
 
 DEFAULT_PORT = "COM4"
+OFFCHIP_KEYS = ("lead", "pad", "common")
 DEFAULT_BAUD = 115200
 
 
@@ -67,6 +71,10 @@ class BenesVoltageController:
             "heater_device": {},
             # Device table from the last GDS_heater CSV import.
             "imported_heaters": {},
+            # GDS_heater shared-ground netlist; None uses DEFAULT_CIRCUIT.
+            "heater_circuit": None,
+            # Off the chip [Ω]: each + lead, each ground pad to the shared node, and that node to the DAC ground.
+            "offchip_ohm": dict.fromkeys(OFFCHIP_KEYS, 0.0),
         }
 
     def _load(self) -> dict:
@@ -104,6 +112,9 @@ class BenesVoltageController:
             }
             settings["default_heater_resistance_ohm"] = self._optional_resistance(
                 stored.get("default_heater_resistance_ohm"))
+            circuit = stored.get("heater_circuit")
+            settings["heater_circuit"] = str(circuit) if circuit else None
+            settings["offchip_ohm"] = self._offchip(stored.get("offchip_ohm", {}))
             return settings
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
             self.load_error = f"Could not read {self.config_path.name}: {error}. Defaults are in use."
@@ -160,6 +171,31 @@ class BenesVoltageController:
         }
         self.save()
 
+    def heater_circuit_path(self) -> Path:
+        stored = self.settings["heater_circuit"]
+        return Path(stored) if stored else DEFAULT_CIRCUIT
+
+    @staticmethod
+    def _offchip(values: dict) -> dict[str, float]:
+        resistances = {}
+        for key in OFFCHIP_KEYS:
+            value = values.get(key)
+            resistance = 0.0 if value is None or str(value).strip() == "" else float(value)
+            if not math.isfinite(resistance) or resistance < 0:
+                raise ValueError("Off-chip resistances must be zero or positive numbers")
+            resistances[key] = resistance
+        return resistances
+
+    def set_offchip_resistances(self, lead: object, pad: object, common: object) -> None:
+        """Store the resistances between the chip pads and the DAC board; blank means 0 Ω."""
+        self.settings["offchip_ohm"] = self._offchip({"lead": lead, "pad": pad, "common": common})
+        self.save()
+
+    def set_heater_circuit(self, path) -> None:
+        """Use a GDS_heater ``.cir`` netlist for the shared heater grounds; None restores the default."""
+        self.settings["heater_circuit"] = None if path is None else str(Path(path))
+        self.save()
+
     def imported_heaters(self) -> dict[str, HeaterDevice]:
         return {name: HeaterDevice(name, values["r_total_ohm"], values["r_heater_ohm"], values["j_peak_per_v"])
                 for name, values in self.settings["imported_heaters"].items()}
@@ -211,9 +247,24 @@ class BenesVoltageController:
             raise ValueError("A physical pin can only be assigned to one MZI")
 
     def save(self) -> None:
-        temp_path = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(self.settings, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        temp_path.replace(self.config_path)
+        # A unique file keeps an earlier failed save available for recovery.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.config_path.parent,
+            prefix=f"{self.config_path.name}.", suffix=".tmp", delete=False,
+        ) as pending:
+            pending.write(json.dumps(self.settings, indent=2, sort_keys=True) + "\n")
+            temp_path = Path(pending.name)
+        for attempt in range(5):
+            try:
+                os.replace(temp_path, self.config_path)
+                return
+            except PermissionError as error:
+                if attempt == 4:
+                    raise OSError(
+                        f"Could not replace {self.config_path} after retrying; "
+                        f"the new settings remain in {temp_path}"
+                    ) from error
+                time.sleep(0.1 * (attempt + 1))
 
     @property
     def connected(self) -> bool:
@@ -285,6 +336,33 @@ class BenesVoltageController:
         return (start + len(target) * seconds_per_byte,
                 start + len(payload) * seconds_per_byte)
 
+    def drive_unpaced(self, voltages: dict[str, object]) -> None:
+        """Send several temporary voltages as one unpaced serial write.
+
+        Every voltage is checked before anything is sent, so a refused value
+        leaves all outputs unchanged. Used where the switches must change
+        together, without Board.send's 10 ms pause between commands.
+        """
+        commands = []
+        for name, value in voltages.items():
+            self._require_switch(name)
+            voltage = validate_voltage(value)
+            pin = self.settings["mapping"][name]
+            if self.board is None or pin is None:
+                raise RuntimeError(f"{name} is not connected to a board pin")
+            self._check_voltage(name, voltage)
+            commands.append((name, pin, voltage))
+        serial = getattr(self.board, "serial", None)
+        if serial is None:
+            for _name, pin, voltage in commands:
+                self.board.send(pin, voltage)
+        else:
+            payload = b"".join(f"DC {pin} {voltage:.2f}\n".encode("ascii") for _name, pin, voltage in commands)
+            if serial.write(payload) != len(payload):
+                raise OSError("Incomplete serial write")
+        for name, _pin, voltage in commands:
+            self.applied_voltages[name] = voltage
+
     def set_calibration(self, name: str, straight: object, cross: object) -> None:
         self._require_switch(name)
         self.settings["calibration"][name] = {
@@ -292,6 +370,28 @@ class BenesVoltageController:
             "cross": self._optional_voltage(cross),
         }
         self.save()
+
+    def set_calibrations(self, values: dict[str, dict[str, object]]) -> None:
+        """Commit cross/bar pairs together after validating the complete batch.
+
+        Public ``bar`` values use the persisted ``straight`` key. A failed
+        save restores the previous complete in-memory calibration table;
+        ``save`` replaces its on-disk file atomically.
+        """
+        checked = {}
+        for name, pair in values.items():
+            self._require_switch(name)
+            checked[name] = {"straight": self._optional_voltage(pair["bar"]),
+                             "cross": self._optional_voltage(pair["cross"])}
+        if not checked:
+            return
+        previous = self.settings["calibration"]
+        self.settings["calibration"] = {**previous, **checked}
+        try:
+            self.save()
+        except BaseException:
+            self.settings["calibration"] = previous
+            raise
 
     def clear_calibration(self, names, state=None) -> None:
         """Forget selected saved voltages without changing board outputs."""

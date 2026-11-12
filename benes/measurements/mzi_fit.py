@@ -237,10 +237,8 @@ def fit_mzi_response(xs, powers, x_unit) -> MZIFit | None:
     return MZIFit(offset, amplitude, x_pi, phase0 % (2 * math.pi), math.sqrt(error / len(powers)), x_unit)
 
 
-def _extreme(points, value, highest, tie):
-    target = max(map(value, points)) if highest else min(map(value, points))
-    close = [point for point in points if abs(value(point) - target) <= tie(target)]
-    return min(close, key=lambda point: (abs(point.voltage), -value(point) if highest else value(point)))
+def _extreme(points, value, highest):
+    return min(points, key=lambda point: ((-1 if highest else 1) * value(point), abs(point.voltage)))
 
 
 def fit_trusted(fit) -> bool:
@@ -272,7 +270,6 @@ def extract_calibration(probe, points, xs, unit="mW", x_unit="mW",
     contrast = len(with_contrast) >= 2 and len(with_contrast) == len([point for point in points if point.power is not None])
     if contrast:
         measured, value = with_contrast, lambda point: point.contrast_db
-        bright_tie = dark_tie = lambda target: 0.5
         extinction = max(map(value, measured)) - min(map(value, measured))
     else:
         measured = [point for point in points if point.power is not None and math.isfinite(point.power)]
@@ -280,19 +277,14 @@ def extract_calibration(probe, points, xs, unit="mW", x_unit="mW",
             raise ValueError(f"{probe.name}: the detector returned fewer than two readings")
         value = lambda point: point.power
         high, low = max(map(value, measured)), min(map(value, measured))
-        bright_tie = lambda target: EXTREME_TIE_FRACTION * (high - low)
-        dark_tie = lambda target: (target * (10 ** (DARK_TIE_DB / 10) - 1) if target > 0
-                                   else EXTREME_TIE_FRACTION * (high - low))
         extinction = math.inf if low <= 0 < high else 10 * math.log10(high / low) if low > 0 else 0.0
     if extinction < min_extinction_db:
         raise ValueError(f"{probe.name}: only {extinction:.1f} dB change at output {probe.output + 1}; "
                          f"check that input {probe.input + 1} is lit and the detector is on that output")
-    if fit_trusted(fit):
-        bright, _ = fitted_extremes(fit, xs, points)
-    else:
-        bright = _extreme(measured, value, True, bright_tie)
-    # The fitted first null may be shallower than a later measured null. Search
-    # every measured point, preferring lower voltage only among near-equal minima.
-    dark = _extreme(measured, value, False, dark_tie)
+    # Save actual optical extrema from the sweep. A cosine fit can describe the
+    # fringe for analysis, but must not move a commanded state away from the
+    # brightest or darkest reading. Only exact ties prefer the lower voltage.
+    bright = _extreme(measured, value, True)
+    dark = _extreme(measured, value, False)
     cross, bar = (bright, dark) if probe.bright_crossed else (dark, bright)
     return MZISweep(probe, points, cross, bar, extinction, fit, unit)

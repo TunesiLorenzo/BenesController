@@ -24,6 +24,7 @@ class LiveOSATests(unittest.TestCase):
             path = Path(folder) / "live.csv"
             seen = []
             states = []
+            bench_events = []
             app = SimpleNamespace(
                 measurement_busy=lambda: False,
                 osa_button=SimpleNamespace(instate=lambda _: False),
@@ -34,6 +35,15 @@ class LiveOSATests(unittest.TestCase):
                 after=lambda delay, callback: callback(),
                 show_osa_live_trace=lambda wave, power, n, stamp: seen.append((n, wave, power)),
                 finish_osa_live=lambda n, filename, error: states.append((n, filename, error)),
+                require_osa_lasers=lambda: bench_events.append("require_lasers"),
+                require_jdsu=lambda: bench_events.append("require_jdsu"),
+                osa_switch_output_var=SimpleNamespace(get=lambda: "1"),
+                osa_output_switch=SimpleNamespace(channel_for=lambda output: output,
+                                                    select_output=lambda output: bench_events.append(
+                                                        f"select_{output}")),
+                claim_osa_lasers=lambda busy: bench_events.append(f"claim_{busy}"),
+                light_osa_lasers=lambda: bench_events.append("light_all"),
+                finish_osa_lasers=lambda: bench_events.append("restore_lasers"),
             )
 
             def spectrum(host, port, fresh_sweeps):
@@ -53,6 +63,8 @@ class LiveOSATests(unittest.TestCase):
             self.assertEqual([row["trace"] for row in rows], ["1", "1", "2", "2"])
             self.assertEqual([item[0] for item in seen], [1, 2])
             self.assertEqual(states[-1], (2, str(path), None))
+            self.assertEqual(bench_events, ["require_lasers", "require_jdsu", "claim_True",
+                                            "light_all", "select_1", "restore_lasers"])
 
 
 if __name__ == "__main__":

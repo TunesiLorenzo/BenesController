@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from benes.gui.theme import PLOT_MIN_SIZE, WDM_MARKER_GID
 from benes.hardware import osa
 from benes.hardware.osa_output_switch import fiber_number
-from benes.measurements.osa_reading import osa_reader
+from benes.measurements.osa_reading import osa_reader, trim_spectrum
 from benes.measurements.spectrum_export import write_spectra
 
 
@@ -29,6 +29,73 @@ class SpectraMixin:
             raise ValueError("Enter a valid OSA host and port in Hardware")
         return host, port
 
+    def request_idle_osa_continuous(self, delay_ms=400):
+        """Schedule an idle OSA check and header refresh, with offline backoff."""
+        if (self.detection_method_var.get() != "OSA" or self._osa_continuous_pending
+                or self._osa_continuous_busy):
+            return
+        self._osa_continuous_pending = True
+        retry_ms = max(0, int((getattr(self, "_osa_idle_retry_at", 0) - time.monotonic()) * 1000))
+        self.after(max(delay_ms, retry_ms), self.ensure_idle_osa_continuous)
+
+    def ensure_idle_osa_continuous(self):
+        """Keep the idle OSA sweeping and sample its verified physical output."""
+        self._osa_continuous_pending = False
+        if self.detection_method_var.get() != "OSA" or self._osa_continuous_busy:
+            return
+        if (self.measurement_busy() or getattr(self, "_connecting_devices", False)
+                or self.osa_button.instate(["disabled"])):
+            self.request_idle_osa_continuous(2000)
+            return
+        try:
+            host, port = self.osa_connection()
+        except ValueError:
+            return
+        switch = self.osa_output_switch
+        output = switch.routed_output if switch.connected else None
+        serial = self._osa_output_route_serial
+        identity = (serial, output)
+        fresh_sweeps = 0 if identity == getattr(self, "_osa_idle_sample_identity", None) else 2
+        self._osa_continuous_busy = True
+        self.set_osa_reading(True)
+
+        def worker():
+            settings = sample = error = None
+            try:
+                with osa.OSASession(host, port) as session:
+                    settings = osa.ensure_continuous_acquisition(session)
+                    if output is not None:
+                        sample = trim_spectrum(osa.read_current_spectrum(session, fresh_sweeps=fresh_sweeps))
+            except Exception as failure:
+                error = str(failure) or type(failure).__name__
+            self.after(0, lambda: self.finish_idle_osa_continuous(settings, error, sample, output, serial))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_idle_osa_continuous(self, settings, error, sample=None, output=None, serial=None):
+        self._osa_continuous_busy = False
+        self.set_osa_reading(False)
+        switch = self.osa_output_switch
+        if error:
+            self._osa_idle_retry_at = time.monotonic() + 15
+            self.osa_connected = False
+            self.osa_settings_status_var.set(f"OSA continuous acquisition unavailable: {error}")
+        else:
+            self._osa_idle_retry_at = 0
+            was_connected = self.osa_connected
+            self.osa_connected = True
+            if not was_connected or settings != getattr(self, "_osa_idle_settings", None):
+                self.show_osa_settings(settings, "OSA ready for continuous acquisition")
+            self._osa_idle_settings = settings
+            if (sample is not None and serial == self._osa_output_route_serial
+                    and switch.connected and switch.routed_output == output):
+                self.record_osa_sampled_powers(*sample, output)
+                self._osa_idle_sample_identity = (serial, output)
+        self.refresh_global_detector_status()
+        if (error or (switch.connected and switch.routed_output is not None)
+                or serial != self._osa_output_route_serial):
+            self.request_idle_osa_continuous(2000)
+
     def osa_reader(self):
         """``read(output=None, on_sweep=None)`` as every measurement takes an OSA reading.
 
@@ -37,7 +104,33 @@ class SpectraMixin:
         """
         host, port = self.osa_connection()
         sweeps = self.wdm_plan.set_osa_sweeps(self.osa_sweeps_var.get())
-        return osa_reader(host, port, sweeps)
+        acquire = osa_reader(host, port, sweeps)
+
+        def read(output=None, on_sweep=None):
+            switch = self.osa_output_switch
+            sampled_output = output if output is not None else (switch.routed_output if switch.connected else None)
+            serial = self._osa_output_route_serial
+            result = acquire(output, on_sweep=on_sweep)
+            # Header updates are best effort; they must not change a measurement's
+            # return value or hide its acquisition errors. Never read Tk vars here.
+            try:
+                sampled_output = int(sampled_output)
+                if 1 <= sampled_output <= 6:
+                    wave, power = trim_spectrum(tuple(list(values) for values in result))
+
+                    def record_sample(w=wave, p=power, o=sampled_output):
+                        if serial != self._osa_output_route_serial:
+                            return
+                        if output is None and (not switch.connected or switch.routed_output != o):
+                            return
+                        self.record_osa_sampled_powers(w, p, o)
+
+                    self.after(0, record_sample)
+            except Exception:
+                pass
+            return result
+
+        return read
 
     def set_osa_reading(self, reading: bool):
         state = "disabled" if reading else "normal"
@@ -62,9 +155,11 @@ class SpectraMixin:
             except Exception as error:
                 message = str(error) or type(error).__name__
                 self.after(0, lambda: (self.set_osa_reading(False),
-                                       self.osa_settings_status_var.set(f"{action} failed: {message}")))
+                                       self.osa_settings_status_var.set(f"{action} failed: {message}"),
+                                       self.request_idle_osa_continuous()))
             else:
-                self.after(0, lambda: (self.set_osa_reading(False), done(result)))
+                self.after(0, lambda: (self.set_osa_reading(False), done(result),
+                                       self.request_idle_osa_continuous()))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -111,20 +206,39 @@ class SpectraMixin:
                           "Applying the OSA settings")
 
     def time_osa_reading(self, readings=3):
-        """Time whole readings as the measurements take them, on the output routed now."""
+        """Time whole routed OSA readings with the same automatic bench setup as scans."""
         try:
             read = self.osa_reader()
-        except ValueError as error:
+            self.require_osa_lasers()
+            self.require_jdsu()
+            output = int(self.osa_switch_output_var.get())
+            self.osa_output_switch.channel_for(output)
+        except (RuntimeError, ValueError) as error:
             messagebox.showerror("OSA timing", str(error), parent=self)
             return
 
         def job():
             times = []
-            for _ in range(readings):
-                started = time.monotonic()
-                wave, _ = read()
-                times.append(time.monotonic() - started)
+            started_lasers = False
+            try:
+                self.light_osa_lasers()
+                started_lasers = True
+                self.osa_output_switch.select_output(output)
+                for _ in range(readings):
+                    started = time.monotonic()
+                    wave, _ = read(output)
+                    times.append(time.monotonic() - started)
+            finally:
+                if started_lasers:
+                    self.finish_osa_lasers()
             return times, len(wave)
+
+        def timed_job():
+            try:
+                return job()
+            except Exception:
+                self.after(0, lambda: self.claim_osa_lasers(False))
+                raise
 
         def done(result):
             times, points = result
@@ -132,7 +246,13 @@ class SpectraMixin:
                 f"{statistics.mean(times):.1f} s per reading (range {min(times):.1f}–{max(times):.1f} s over "
                 f"{len(times)}, {self.wdm_plan.settings['osa_sweeps']} sweep(s) each, {points} points).")
 
-        self.run_osa_task(job, done, f"Timing {readings} OSA readings")
+        self.claim_osa_lasers(True)
+
+        def finish(result):
+            self.claim_osa_lasers(False)
+            done(result)
+
+        self.run_osa_task(timed_job, finish, f"Timing {readings} OSA readings")
 
     def osa_trace_name(self, output):
         """Identify the current routed input as well as the sampled output/fiber."""
@@ -141,32 +261,44 @@ class SpectraMixin:
         return f"In {input_port} → Out {output} · Fiber {fiber_number(output)}"
 
     def start_osa_read(self, output=None):
+        """Legacy single-trace entry point using the same automatic bench setup."""
         try:
             read = self.osa_reader()
-            if output is not None:
-                output = int(output)
-                if not self.osa_output_switch.connected:
-                    raise RuntimeError("Connect the OSA output switch first (dry run is available)")
-                self.osa_output_switch.channel_for(output)
+            self.require_osa_lasers()
+            self.require_jdsu()
+            output = int(self.osa_switch_output_var.get() if output is None else output)
+            self.osa_output_switch.channel_for(output)
         except (RuntimeError, ValueError) as error:
             messagebox.showerror("OSA read unavailable", str(error), parent=self)
             return
         self.set_osa_reading(True)
+        self.claim_osa_lasers(True)
         self.begin_activity("osa_read", f"Reading OSA {'output ' + str(output) if output is not None else 'trace'}...")
 
         def acquire():
+            lasers_started = False
             try:
-                if output is not None:
-                    self.osa_output_switch.select_output(output)
+                self.light_osa_lasers()
+                lasers_started = True
+                self.osa_output_switch.select_output(output)
                 data = read(output)
             except Exception as error:
                 self.after(0, lambda error=error: self.osa_failed(str(error)))
             else:
                 self.after(0, lambda: self.finish_osa_read(data, output))
+            finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception:
+                        pass
 
         threading.Thread(target=acquire, daemon=True).start()
 
     def finish_osa_read(self, data, output):
+        self.claim_osa_lasers(False)
+        self.osa_connected = True
+        self.refresh_global_detector_status()
         if output is not None:
             self.osa_output_var.set(str(output))
             self.osa_switch_status_var.set(
@@ -183,8 +315,8 @@ class SpectraMixin:
     def read_all_osa_outputs(self):
         try:
             read = self.osa_reader()
-            if not self.osa_output_switch.connected:
-                raise RuntimeError("Connect the OSA output switch first (dry run is available)")
+            self.require_osa_lasers()
+            self.require_jdsu()
             outputs = self.osa_output_switch.mapped_outputs()
             if not outputs:
                 raise RuntimeError("Map at least one output fiber to a JDSU channel in Selector setup")
@@ -192,12 +324,16 @@ class SpectraMixin:
             messagebox.showerror("OSA read unavailable", str(error), parent=self)
             return
         self.set_osa_reading(True)
+        self.claim_osa_lasers(True)
         self.begin_activity("osa_read", "Reading all OSA outputs...", len(outputs) + 1)
         self.osa_switch_status_var.set(f"Reading OSA spectra from outputs {', '.join(map(str, outputs))}...")
 
         def acquire_all():
             spectra = []
+            lasers_started = False
             try:
+                self.light_osa_lasers()
+                lasers_started = True
                 for output in outputs:
                     self.osa_output_switch.select_output(output)
                     spectrum = read(output)
@@ -208,11 +344,18 @@ class SpectraMixin:
                 self.after(0, lambda error=error: self.osa_failed(str(error)))
             else:
                 self.after(0, lambda: self.show_all_osa_spectra(spectra))
+            finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception:
+                        pass
 
         threading.Thread(target=acquire_all, daemon=True).start()
 
     def show_all_osa_spectra(self, spectra):
         self.set_osa_reading(False)
+        self.claim_osa_lasers(False)
         # Each "Read all" sweep gets its own figure, with every output overlaid in it.
         opened = False
         for output, (wave, power) in spectra:
@@ -234,7 +377,14 @@ class SpectraMixin:
             return
         try:
             host, port = self.osa_connection()
+            self.require_osa_lasers()
+            self.require_jdsu()
+            output = int(self.osa_switch_output_var.get())
+            self.osa_output_switch.channel_for(output)
         except ValueError as error:
+            messagebox.showerror("OSA recording", str(error), parent=self)
+            return
+        except RuntimeError as error:
             messagebox.showerror("OSA recording", str(error), parent=self)
             return
         path = filedialog.asksaveasfilename(
@@ -244,14 +394,20 @@ class SpectraMixin:
             return
         stop = threading.Event()
         self.osa_live_stop = stop
+        self._osa_live_output = output
         self.set_osa_reading(True)
+        self.claim_osa_lasers(True)
         self.osa_live_stop_button.configure(state="normal")
         self.begin_activity("osa_read", "Recording OSA spectra...")
 
         def acquire():
             count = 0
             error_message = None
+            lasers_started = False
             try:
+                self.light_osa_lasers()
+                lasers_started = True
+                self.osa_output_switch.select_output(output)
                 with open(path, "w", newline="", encoding="utf-8") as file:
                     writer = csv.writer(file)
                     writer.writerow(("trace", "completed_at", "wavelength_nm", "power_dbm"))
@@ -268,6 +424,12 @@ class SpectraMixin:
                                    self.show_osa_live_trace(w, p, n, t))
             except Exception as error:
                 error_message = str(error) or type(error).__name__
+            finally:
+                if lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception as error:
+                        error_message = error_message or str(error)
             self.after(0, lambda n=count, message=error_message: self.finish_osa_live(n, path, message))
 
         threading.Thread(target=acquire, daemon=True).start()
@@ -282,7 +444,8 @@ class SpectraMixin:
         if self.osa_live_stop is None:
             return
         self.show_spectrum(wave, power, name=f"{number} · {completed_at[11:23]}",
-                           restore_buttons=False, new_window=number == 1, trimmed=True)
+                           restore_buttons=False, new_window=number == 1, trimmed=True,
+                           output_port=self._osa_live_output)
         axes = self.osa_axes
         if axes is not None:
             while len(axes.lines) > 20:
@@ -295,6 +458,9 @@ class SpectraMixin:
         self.osa_live_stop = None
         self.osa_live_stop_button.configure(state="disabled")
         self.set_osa_reading(False)
+        self.claim_osa_lasers(False)
+        self.osa_connected = error is None
+        self.refresh_global_detector_status()
         self.finish_activity("osa_read", f"Recorded {count} OSA traces")
         self.osa_settings_status_var.set(f"Recorded {count} OSA traces to {path}" +
                                          (f"; stopped with error: {error}" if error else ""))
@@ -304,7 +470,10 @@ class SpectraMixin:
     def osa_failed(self, error):
         self.finish_activity("osa_read", "OSA read failed")
         self.set_osa_reading(False)
+        self.claim_osa_lasers(False)
         self.osa_switch_status_var.set(f"OSA read failed: {error}")
+        self.osa_connected = False
+        self.refresh_global_detector_status()
         messagebox.showerror("OSA read failed", error, parent=self)
 
     def show_spectrum(self, wave, power, name=None, restore_buttons=True, output_port=None, trimmed=False,
@@ -337,6 +506,8 @@ class SpectraMixin:
         if output_port is None:
             selected_output = self.detector_port(self.osa_output_var)
             output_port = None if selected_output is None else selected_output + 1
+        if hasattr(self, "record_osa_sampled_powers"):
+            self.record_osa_sampled_powers(wave, power, output_port)
         # Dataset saves use the current acquisition for each output, not every
         # historical overlay trace that happens to share the same port.
         if output_port is not None:
