@@ -10,7 +10,7 @@ The code is split in four layers:
 | --- | --- |
 | `benes/core` | Network topology, route solver, heater current-density limits |
 | `benes/hardware` | Drivers: voltage board, Arduino meter, HP 8152A, VIAVI OSA, JDSU switch, Newport 9016 lasers |
-| `benes/measurements` | Scans, MZI probing and fitting, crosstalk matrix, WDM comb evaluation, datasets, CSV export |
+| `benes/measurements` | Scans, MZI probing and fitting, heater toggles and thermal coupling, WDM comb evaluation, datasets, CSV export |
 | `benes/gui` | One mixin per tab or dialog, combined into `BenesApp` in `app.py` |
 
 Every setting persists in a `benes_*_config.json` file beside the app (or beside the exe when frozen). A dry-run or simulated mode exists for every instrument, so the whole workflow can be rehearsed without hardware.
@@ -32,7 +32,7 @@ The JDSU switch is what makes every output reachable from a single detector: clo
 | Arduino Uno + detector | Raw A0 optical stream for calibration and scans | USB serial, COM3, 2,000,000 baud, Stream: raw | Hardware → Arduino meter | `benes_power_meter_config.json` |
 | Newport 9016 laser bank | One laser per chip input | GPIB0::19::INSTR | Hardware → Newport lasers; slot map in MZI calibration | `benes_laser_bank_config.json` |
 
-Every OSA reading, in every tab (trace reads, laser detection, MZI calibration, crosstalk scans and matrix, the voltage optimizer, WDM scans, Evaluate Configuration and dataset batches), is taken the same way: it waits for two complete sweeps after the last change, so the trace lies wholly after a JDSU move or heater step, then averages **Sweeps per reading** (Hardware → OSA, 1–16, default 1) in linear power. More sweeps reduce noise and multiply the time of every reading.
+Every OSA reading, in every tab (trace reads, laser detection, MZI calibration, voltage scans, the voltage optimizer, WDM scans, Evaluate Configuration and dataset batches), is taken the same way: it waits for two complete sweeps after the last change, so the trace lies wholly after a JDSU move or heater step, then averages **Sweeps per reading** (Hardware → OSA, 1–16, default 1) in linear power. More sweeps reduce noise and multiply the time of every reading.
 
 **OSA acquisition settings** (Hardware → OSA & output switch) read and write the instrument's own setup over the network (commands from VIAVI *Programming the MTS/T-BERD* rev 007, ch. 5; see `docs/OSA_REMOTE_GUIDE.md`). **Read from OSA** fills in acquisition mode, resolution, high sensitivity, OSA averaging and the manual wavelength range; **Apply to OSA** stops the acquisition, writes them, reads each one back and reports any the module refused. With **Single** acquisition each reading starts one sweep after the change and waits for it (`STAT:WEAcq?`), about one sweep per reading instead of up to two; **Continuous** restarts free-running sweeps and keeps the two-sweep wait. A narrower range, lower sensitivity and no OSA averaging also shorten a sweep, but check the noise floor stays below the weakest leak line you measure. **Time a reading** takes three readings exactly as the measurements do, on the output routed now, and reports the seconds per reading.
 
@@ -75,14 +75,14 @@ To check the topology, solver and drivers without hardware, run `python -m unitt
 
 ## GUI tour
 
-The window has seven tabs, ordered by workflow. The shared header selects **OSA** or **Power meter** and shows whether that detector is connected. With the power meter selected, its current dBm reading stays visible in yellow on every tab. The status strip below it names the running step and shows progress.
+The window has five tabs, ordered by workflow. The shared header selects **OSA** or **Power meter** and shows whether that detector is connected. With the power meter selected, its current dBm reading stays visible in yellow on every tab. The status strip below it names the running step and shows progress.
 
 | Tab | What you do there | Key controls |
 | --- | --- | --- |
 | Routing | Pick routes, set MZI states, route full permutations, evaluate a configuration | Route explorer diagram, **X / = / 0** per MZI, **Route permutation**, **Shuffle**, **Apply path (drive bar/cross)**, **Evaluate Configuration**, **Optimize voltages**, **All off / Restore previous routing + lasers** |
-| Hardware | Connect instruments (tried automatically at startup); **Devices** status list; sub-tabs Voltage board, OSA & output switch, Arduino meter, HP 8152A meter, Newport lasers (laser current and TEC per slot) | **Connect all**, **Connect**, **Dry run**, **Simulate**, **Selector setup…**, **Start stream**, **MZI ↔ pin mapping / calibration…**, Newport **Set**, **Turn ON / OFF**, **ALL CURRENT OFF**, **Detach** |
+| Hardware | Connect instruments (tried automatically at startup); **Devices** status list; sub-tabs Voltage board, OSA & output switch, Arduino meter, HP 8152A meter, Newport lasers (laser current and TEC per slot), Voltage scan | **Connect all**, **Connect**, **Dry run**, **Simulate**, **Selector setup…**, **Start stream**, **MZI ↔ pin mapping / calibration…**, Newport **Set**, **Turn ON / OFF**, **ALL CURRENT OFF**, **Detach** |
 | MZI calibration | Find each MZI's bar and cross voltages; check states | Meter and laser settings, **Sweep selected MZI**, **Calibrate all visible MZIs**, **Alignment check (all 0 V)**, **Check routed states**, **Check all routes with power meter**, **Detect six lasers** |
-| Thermal crosstalk | Manual voltage scans per switch and the automatic κ matrix | **Scan selected switches**, **Plan**, **Run matrix**, **X axis**, **Open results…** |
+| Heater dynamics | Toggle heaters and average the edges; predict the shared-ground jump; measure the thermal coupling κ with a victim at quadrature (can run in its own window) | **Toggle together**, **Aggressor scan (each alone)**, **Predict**, **Plan**, **Measure κ**, **Complete κ batch**, **Open in own window** |
 | Dataset coverage | Link a dataset folder, save acquisitions, run batch scans, see coverage | **Initialize full 720-permutation set**, **Save six-laser configuration**, **Run all 720 output permutations**, **Run all 4096 switch states**, **Analyse** |
 
 ### Route explorer (Routing tab)
@@ -101,7 +101,7 @@ The window has seven tabs, ordered by workflow. The shared header selects **OSA*
 
 ### Bench off after every scan
 
-A scan left alone must not keep heaters hot or lasers lit. When any of these ends, finished, stopped or failed, every MZI is set to 0 V and every Newport laser current is turned off (TECs stay on): MZI calibration and its state and power-route checks, the crosstalk scan and matrix, the WDM scan and **Evaluate Configuration**, the dataset batch and **Optimize voltages**. The status strip adds "MZIs at 0 V, lasers off", and anything that does not confirm off is listed in a warning.
+A scan left alone must not keep heaters hot or lasers lit. When any of these ends, finished, stopped or failed, every MZI is set to 0 V and every Newport laser current is turned off (TECs stay on): MZI calibration and its state and power-route checks, the voltage scan, the thermal-coupling run, the WDM scan and **Evaluate Configuration**, the dataset batch and **Optimize voltages**. The status strip adds "MZIs at 0 V, lasers off", and anything that does not confirm off is listed in a warning.
 
 The button at the top right of the Routing tab toggles the bench:
 
@@ -121,11 +121,11 @@ Every voltage sent to the board is checked against the heater's current density,
 
 ## MZI calibration
 
-Calibration finds each MZI's bar and cross voltages, which every later route, scan and check sends. The OSA, HP 8152A and Arduino + HP BNC methods sweep each MZI with a *probe*: one lit input, one read output, and every other MZI in a fixed state, so the light reaches that output in only one of the swept MZI's states. **Power Meter (New)** uses joint routing-table optimization as described below.
+Calibration finds each MZI's bar and cross voltages, which every later route, scan and check sends. The OSA, HP 8152A and Arduino + HP BNC methods sweep each MZI with a *probe*: one lit input, one read output, and every other MZI in a fixed state, so the light reaches that output in only one of the swept MZI's states.
 
 ![MZI calibration: the probe, and the cos² fit with its first maximum, quadrature and first null](images/mzi_calibration.png)
 
-The probe-based methods treat uncalibrated MZIs as cross at 0 V. Once an MZI is calibrated, later probes may hold it at bar so the detector can see further. **Power Meter (New)** starts with unknown states at 0 V and verifies its final voltages before saving.
+The probe-based methods treat uncalibrated MZIs as cross at 0 V. Once an MZI is calibrated, later probes may hold it at bar so the detector can see further.
 
 ### Choose a detection method
 
@@ -152,60 +152,6 @@ Arduino mode.
 4. Set the low and high voltage, step and settle time.
 5. Press **Sweep selected MZI**, check its plot, then **Save the voltages found**. Or press **Calibrate all visible MZIs** to run every round, grouped by input and output so lasers and the JDSU move as little as possible.
 6. With the OSA method, tick **Then check all-cross and all-bar** to verify the result.
-
-### Power Meter (New): complete shared-table calibration
-
-Connect the voltage board, Newport lasers, HP 8152A and JDSU selector. Keep
-mapped laser TECs on and select an initialized dataset. Choose **Power meter**,
-**Power Meter (New)** and **JDSU common (any output)**, set the allowed voltage
-interval and heater settle time, then press **Calibrate complete cross/bar
-table**. All six inputs and outputs must be available. There is no separate
-behavior-check routine to run first.
-
-The run obtains one cross/bar voltage pair for each of the 12 switches. Each
-laser remains at its fixed wavelength and input, and only one input emits at a
-time, so an integrated power meter can identify the source without an OSA.
-Unknown states at 0 V are allowed. **Sweep selected MZI**, probe path choices and
-OSA checks do not apply to this complete shared-table method.
-
-The stages run automatically:
-
-1. Measure detector background/noise with all sources off, then confirm usable
-   light from every input separately.
-2. Scan coarse heater positions in V² and fit resolved fringes to initialize
-   candidate voltage pairs. These observations alone do not establish labels.
-3. Refine all 24 entries against measured routing performance in several
-   configurations, exercising both states and input arms of every switch.
-   Minimize wrong-output power divided by total received power, with a
-   received-power guard. A good point must work in multiple configurations.
-4. Repeat bounded adaptive updates until voltages settle within **converged
-   at [V]** (default 0.05 V). **Max rounds** defaults to 6; a bounded automatic
-   restart can replace a stalled table within that budget.
-5. Verify cross/bar assignments, both states and input arms for every MZI, all
-   36 input/output pairs, and complete configurations withheld from fitting.
-   The **Pass margin [dB]** sets required output discrimination. Save all
-   voltages together only after convergence and every required check passes.
-
-Voltage scans keep their laser and JDSU output fixed to avoid selector delays
-at every point. Watch the current phase, laser/output selection and raw reads
-in the live view and Output matrix. Plots show measured wrong-output routing
-loss; cross and bar curves are independent, not complementary curves inferred
-from one another. Table entries remain provisional until the saved status is
-shown. Signed raw readings and failed attempts remain in the diagnostics;
-missing power cannot count as a perfect null.
-
-Results and `pm_checkpoint.json` are written to the dataset calibration folder.
-To resume, select **Resume Power Meter (New) run...** and choose that checkpoint,
-keeping the same pin mapping, input wavelength mapping and detection setup.
-Only version 3 `joint_table_v3` checkpoints can resume; previous-method
-checkpoints require a new run. Stop and errors return heaters to 0 V. Complete
-run cleanup switches laser emission off and keeps TECs on. Failed verification
-leaves the previous saved calibration in place.
-
-A shared pair may fail when thermal coupling or wavelength dependence changes
-its response across configurations. Withheld checks expose some such conflicts;
-they cannot guarantee the exact optimum in every possible permutation. Inspect
-failed checks when the run cannot obtain a verified table.
 
 ### Other power-meter methods
 
@@ -234,7 +180,7 @@ T(x) = \text{offset} + A\,\frac{1 + \cos\left(\pi x / x_\pi + \varphi_0\right)}{
 $$
 
 - $x$ is heater power in mW, $x = I^2 R_\text{heater}$ with $I = V / R_\text{total}$, or $x = V^2$ when the resistance is unknown.
-- The fit describes the fringe for analysis. Cross and bar setpoints use the brightest and darkest measured readings across the full sweep. The OSA uses two-line contrast when both lines were measured; a power meter uses optical power. Exact ties resolve to the lowest absolute voltage.
+- The fit describes the fringe for analysis. Cross and bar setpoints use the first adjacent bright and dark turning points encountered as voltage increases, keeping both states on the same half-fringe. The OSA uses two-line contrast when both lines were measured; a power meter uses optical power. If no adjacent pair can be identified, extraction falls back to the global measured extremes.
 
 To apply a change in this extraction to a saved run without measuring again, press **Re-extract saved calibration…** in MZI calibration and pick the run's folder. A table shows the voltages in use beside the re-extracted ones; **Apply** saves the changed ones and re-sends the Routing states. Outside the app, `python -m benes.measurements.recalibrate <calibration folder>` prints the same table, and `--apply` writes it into `benes_voltage_config.json` after saving a timestamped `.bak` copy (close the app first, since it rewrites that file from memory).
 
@@ -266,74 +212,85 @@ all MZIs to 0 V, and saves CSV/JSON results in a calibration folder.
 
 **Detect six lasers (1550–1560 nm)** finds six peaks on the OSA and writes them into the WDM plan: the longest wavelength goes to input 1, the shortest to input 6.
 
-## Thermal crosstalk matrix
+## Voltage scan (Hardware)
 
-The automatic matrix measures $\kappa$ for each aggressor–victim pair: the share of the aggressor's heater power that the victim MZI effectively feels. It needs calibrated MZIs and reuses the detection method from the MZI calibration tab and the voltage limits, step and settle time of the manual scan.
-
-![Crosstalk matrix: seven steps per aggressor–victim pair](images/crosstalk_matrix.png)
-
-### What is evaluated
-
-1. **Path correction.** The aggressor also warms the other MZIs on the lit path, which scales both sweeps by the same path factor. The bright point is often not exactly stationary: when the heater cannot reach the true maximum it sits at 0 V, so the reference also sees part of the victim's own shift. The fit gives the victim's response $T$ at both biases, and each point solves for the $\Delta\varphi$ that the path factor cancels from:
-
-   $$
-   \frac{P(x)/P(0)}{P_\text{ref}(x)/P_\text{ref}(0)} = \frac{T(\varphi_q+\Delta\varphi)/T(\varphi_q)}{T(\varphi_b+\Delta\varphi)/T(\varphi_b)}
-   $$
-
-2. **Phase shift.** Without the reference, the victim's fitted cos² is inverted on the branch where the bias sits, turning $P$ into $\Delta\varphi$ from the first point. Both forms stay valid while the victim remains within $\pm\pi/2$ of quadrature.
-3. **κ.** A straight-line fit of $\Delta\varphi$ against aggressor heater power gives a slope, divided by the victim's own phase per heater power ($\pi / x_\pi$ from step 2):
-
-$$
-\kappa = \frac{d\Delta\varphi_\text{victim} / dP_\text{aggressor}}{d\varphi_\text{victim} / dP_\text{victim}}
-$$
-
-$\kappa$ is reported only when both heaters have resistances, or both have none, so both drives are in the same unit. `crosstalk_matrix.json` also keeps `kappa_uncorrected`, from the quadrature sweep alone. Where the victim's bright and dark routes meet again at a heated path MZI, the reference can over-correct, and the two differ.
-
-A victim whose sweep changes the reading by less than 3 dB, or cannot be fitted, is skipped: its pairs are marked `!` and the run carries on with the next probe.
-
-### Keeping the aggressor's light away from the detector
-
-Held MZIs never block light completely (about 20 dB). Light that leaks through the aggressor can reach the detector and interfere with the probed light; as the aggressor switches, that interference moves the quadrature reading as if the victim's phase had changed. The **leak order** of a probe counts the held MZIs that must leak before light through the aggressor reaches the detector. Each leak weakens that light by one extinction: one leak still moves the reading by tenths of a radian, two by a few hundredths. Order 0 means the aggressor steers the detected light itself; MZIs that no detected light passes through are *optically isolated*.
-
-The plan measures each aggressor with a probe of the highest leak order any probe of its victim reaches (orders past 3 count alike), then uses as few probes as it can. With every input and output available, 98 of the 132 pairs are optically isolated and only four (S3.1→S2.1, S3.1→S4.1, S3.2→S2.2, S3.2→S4.2) cannot reach two leaks. `crosstalk_matrix.json` records each pair's `leak_order`.
-
-After each sweep the curve is checked for light, rather than heat, moving it. The pair keeps no κ and is marked `path` when:
-
-- two or more points give no phase, or the shift passes 1.3 rad, so the quadrature readout folded back;
-- a term in the aggressor's own switching, $\cos(\pi x / x_\pi)$ with $x_\pi$ from its calibration, of at least 0.15 rad leaves under 40 % of a straight line's residual;
-- the shift turns back by more than 0.5 rad, since heat moves the victim one way.
-
-The reason is saved as `contamination` in `crosstalk_matrix.json`; the slope stays in `slope_rad_per_x`.
-
-### Options
-
-| Option | Default | Effect |
-| --- | --- | --- |
-| **Path reference sweep (victim bright)** | On | Removes path heating; doubles the aggressor sweeps |
-| **Adjacent MZIs only (same or next stage)** | On | Pairs more than one stage apart are left out as negligible |
-| **Min. leak order** | 2 | Pairs whose best probe lets the aggressor's light reach the detector after fewer leaks are marked × and not measured |
-| **Pretest: skip aggressors that do not move the victim** | On | Swings the aggressor low-high-high-low twice at quadrature, so linear drift cancels |
-| **Min. victim shift [mrad]** | 20 | A pretest step must beat this and $4\sigma$ of the readings, or the pair is marked n.s. and not swept |
-
-### Run it
-
-1. Calibrate the MZIs first; probes may hold up to two calibrated MZIs at bar.
-2. Select **Aggressors** and **Victims** (all 12 by default) and press **Plan**. A pair is unmeasurable when no probe of the victim reaches the minimum leak order; the plan also counts the optically isolated pairs.
-3. Press **Run matrix**. The **κ matrix** tab fills in live. Cells without a value are marked n.s. (pretest saw no shift), far (more than one stage apart), × (no probe keeps the aggressor's light from the detector), path (the curve follows the aggressor's switching; no κ), or ! (victim probe failed); blank cells are not measured yet. The **Victims** tab shows each probe's victim sweep with its fit, quadrature bias (○) and bright reference (△), beside the phase shift for each aggressor. Pick a victim from its list; **Follow the running victim** switches to each new victim.
-
-Results go to `Results/Crosstalk_matrix/<time>_matrix/`: `crosstalk_matrix.json`, `crosstalk_matrix.csv` (κ, aggressor rows × victim columns), `crosstalk_sweeps.csv`, the heatmap and one plot per victim.
-
-### Manual voltage scan
-
-**Single-switch scan**, at the bottom of the tab's controls, sweeps selected switches one by one along the route chosen in Routing and plots the detector response.
+**Hardware → Voltage scan** sweeps selected switches one by one along the route chosen in Routing and plots the detector response. It is a diagnostic for any detector; the thermal coupling itself is measured in Heater dynamics.
 
 1. In **Route explorer**, choose the input and output.
-2. Choose the detector in the shared header, then set the detailed power-meter options in **MZI calibration**: the OSA, or a power meter (**HP 8152A**, **Arduino + HP BNC** or **Power Meter (New)**, which reads the HP 8152A) through the JDSU or on one fixed output.
+2. Choose the detector in the shared header, then set the detailed power-meter options in **MZI calibration**: the OSA, or a power meter (**HP 8152A** or **Arduino + HP BNC**) through the JDSU or on one fixed output.
 3. Select switches (Ctrl/Shift), set limits, step and settle, add a **Comment**.
-4. Optionally press **Test reading and GPIB read rate** (12 triggered readings). The HP filter is 8 Hz off / 2 Hz on, so GPIB rate is not optical bandwidth.
+4. Optionally press **Test reading and GPIB read rate** on the HP 8152A page (12 triggered readings). The HP filter is 8 Hz off / 2 Hz on, so GPIB rate is not optical bandwidth.
 5. Press **Scan selected switches**. Each switch returns to 0 V after its sweep, also on failure.
 
 With a power meter only the selected input's Newport laser is lit (the lasers return to their earlier states afterwards) and the JDSU is routed to the selected output; a meter fixed on one output needs that output selected. HP and Arduino optical plots use dBm. For Arduino, connect the HP GPIB interface and explicitly press **Set BNC dBm reference** in Routing after the optical path is ready (input 1 and JDSU output 5 by default, both selectable). With **Arduino + HP BNC**, a point outside the ADC window triggers a fixed HP range change and another Arduino reading at the same voltage before the scan advances. The OSA gives peak and window-mean power per voltage (linear mean, shown in dBm), with the JDSU routed to the selected output when it is connected. **X axis** switches the plots between volts and heater power. Each run saves `base_setting.json`, `base_path.png`, one PNG per switch and `crosstalk_dataset.csv` under `Results/Crosstalk_scan/Port{in}-Port{out}_{time}/`. **Open results…** replots any saved scan.
+
+## Heater dynamics
+
+An aggressor heater moves the light at a detector in two ways:
+
+- **Electrically, at once.** The heaters of a stage share an on-chip ground. When one heater switches on, the ground rises and every other heater of that stage gets less power. If one of them is on the lit path, the light changes within the edge latency (about 1–2 ms).
+- **Thermally, slowly.** Heat spreads over tens to hundreds of milliseconds.
+
+The **Heater dynamics** tab measures both and predicts the electrical part. **Open in own window** moves the tab into its own window; closing that window, or **Attach to main window**, brings it back. Settings and results are kept either way. Neither works while a toggle test is running.
+
+### Heater toggle transient
+
+This is the toggle test that used to sit under the Arduino meter in Hardware. It streams the raw Arduino while the selected switches toggle as a square wave, and averages every edge:
+
+- **Toggle together** drives all selected switches at once.
+- **Aggressor scan (each alone)** runs one switch at a time and writes a `summary.csv`/`summary.png` comparing them.
+
+The light path to the toggle output is worked out from the Routing states: the input the configuration sends to that output, and the MZIs it passes through. **Keep current** means the output the JDSU is routed to. The path is shown under the switch list. **Only off the light path** (on by default) hides those MZIs from the list, because toggling them switches the detected light instead of measuring crosstalk. Untick it to toggle a path MZI on purpose, for example to see its own heating. The list follows every routing change and keeps the selection of switches that are still listed.
+
+Use a half-period of at least 5× the slowest time constant you expect; 300 ms cuts off the thermal tail. Results go to the dataset's `aggressor_toggle` folder (`Results/Toggle_transient` without a dataset).
+
+### Predicted electrical jump
+
+**Predict** computes, for each aggressor, the immediate change of the light at the output:
+
+1. The heater circuit (Mapping → ground circuit) gives each lit-path heater's power change ΔP when the aggressor goes from low to high.
+2. That heater's calibration fit, φ = π·P/x_π + φ₀, turns ΔP into a phase change Δφ.
+3. The path transmission with the aggressor high is divided by the transmission with it low.
+
+Fits are the newest usable fit per MZI found in the `mzi_calibration.json` runs under **Calibration fits**. Blank means the dataset's `calibration` folder. A fit counts as usable when its rms is below 15 % of its amplitude. An aggressor that is itself on the lit path is marked as switching the light, not as a jump.
+
+- **Current configuration** uses the Routing states and the voltages now applied. The aggressors, levels and output come from the toggle test settings; with no switch selected, every listed switch is used. The result is in % of the light at the output.
+- **Saved aggressor scan** uses the states, voltages and output each aggressor was measured with. The result is in ADC: the level before the edges, minus **Detector dark**, times the relative change. Each aggressor is shown beside two measured steps:
+  - the **fast** step, the mean over **Fast window** (default 3–15 ms, one period of the 84 Hz line);
+  - the **settled** step, at the end of the half-period, which includes heat.
+
+  The table and `electrical_jump.csv`/`.png` (written into the scan folder) list each moved path heater with its ΔP, Δφ and the run its fit came from.
+
+A finished toggle run is predicted automatically when fits are available.
+
+Path heaters usually sit near their transmission peak, where the response is quadratic in Δφ. The predicted size there depends strongly on φ₀, so the sign and which aggressors jump are more reliable than the exact size.
+
+### Thermal coupling κ (victim at quadrature)
+
+This measures how much of an aggressor's heater power reaches a victim MZI as heat, with the shared-ground jump separated out. Select **Victims** and **Aggressors** and press **Plan**, then **Measure κ**. **Complete κ batch** selects every MZI in both lists, enables **Same or adjacent stage only**, shows the complete plan and starts it through the same checks as **Measure κ**. It needs the voltage board, the Arduino raw stream (HP BNC), the JDSU and the Newport lasers.
+
+**Plan** chooses a probe for each victim: an input, an output and MZIs held at bar so the victim's light reaches the detector. Light that goes through an aggressor must leak through at least **Min. leak order** held MZIs (default 2) before it reaches the detector; otherwise switching the aggressor would move the reading optically. **Same or adjacent stage only** (on by default) leaves out pairs further apart. With every input and output, 54 of the 58 neighbouring pairs are measurable; S3.1→S2.1, S3.1→S4.1, S3.2→S2.2 and S3.2→S4.2 cannot reach two leaks.
+
+For each victim:
+
+1. The probe's input is lit and its output routed. The background MZIs go to their calibrated voltages.
+2. The victim is set to its calibrated bright and dark voltages and both levels are read. A bisection then finds the voltage at the mid level: quadrature, where the reading is linear in phase.
+3. The level is read with the victim heater about 1.5 mW below and above quadrature (powers from the heater circuit). This gives the slope in ADC per mW of victim heater power. Every step is then expressed as the victim heater power that would cause it, with no phase sign to track.
+
+**Validate at opposite quadrature** is enabled by default. The circuit power spacing between the calibrated bright and dark extrema predicts the adjacent half-fringe. The software locates its midpoint, verifies that its local slope has the opposite sign, and repeats every aggressor toggle there. A valid phase/power step reverses raw ADC sign but keeps the same sign after division by the local slope. The table reports **pass**, **FAIL sign**, **FAIL slope**, **inconclusive**, or **unavailable**. The second run is saved below each pair in `opposite_quadrature/` and doubles the toggling time; untick the option for a single-quadrature diagnostic.
+
+Each aggressor then toggles between its calibrated cross and bar voltages (**Half-period**, **Cycles**) with the Arduino streaming, and the edges are averaged as in the toggle test:
+
+| Result | Meaning |
+| --- | --- |
+| **Fast** step | The step at the edge: the slow part is fitted with c + a·(1 − e^(−t/τ)) from the start of **Fast window** and extrapolated back to the edge latency, so heat that already arrived is removed. It is the shared-ground drop, shown beside the circuit's prediction for the victim (**Fast / circuit**). |
+| **Settled** step | The mean over the last quarter of the half-period: ground drop plus heat. When 5τ exceeds the half-period the heat has not settled, and the fit's asymptote is used instead (marked * and hatched). |
+| **κ** | (settled − circuit ground drop) / aggressor ΔP, both from the circuit: the share of the aggressor's heater power the victim feels as heat. |
+| **τ** | The thermal time constant of the slow part. A fit pinned at the 10 s search limit has no resolved asymptote and is marked not settled; 10 s is a fit boundary, not a measured time constant. |
+
+The summary gives κ per stage distance (same, adjacent, 2+): the mean weighted by each pair's error, or the scatter between pairs when they disagree by more than their errors. Pairs that explicitly fail the two-quadrature check are excluded; inconclusive, unavailable and unchecked pairs remain visible. These are the shared coefficients the in-place model uses.
+
+Use a half-period of at least 5τ; the 1000 ms default suits τ up to 200 ms. Results go to `aggressor_toggle/<time>_thermal_coupling/` (or `Results/Toggle_transient/` without a dataset): `thermal_coupling.csv` (one row per pair), `thermal_coupling.json` (pairs, κ by distance and skipped pairs with the reason), `thermal_coupling.png`, and one toggle folder per pair. When the calibration folder contains a cold sweep of the victim on the same input/output probe, that pair folder also gets `calibration_movement.png`: the cold optical curve versus calibration heater power, vertical lines for the quadrature bias, circuit-only position, measured fast position and measured settled/fitted position, and the transient expressed in equivalent victim mW.
 
 ## Measurement workflows
 
@@ -385,7 +342,7 @@ A full session goes from connecting the instruments to a calibrated chip that ca
 4. **Wavelengths.** Press **Detect six lasers**, or type the comb lines, then **Save six-laser configuration**.
 5. **Check alignment.** Run **Alignment check (all 0 V)** to see whether every MZI is in its unbiased state.
 6. **Calibrate.** Run **Calibrate all visible MZIs**, then the all-cross and all-bar checks.
-7. **Crosstalk (optional).** **Plan** and **Run matrix** in Thermal crosstalk.
+7. **Heat (optional).** In Heater dynamics, **Plan** and **Measure κ** for the thermal coupling.
 8. **Measure.** Route permutations and press **Evaluate Configuration**, or run a dataset batch.
 
 To rehearse without hardware, use a dry-run voltage board, OSA **Simulate** and a dry-run JDSU (**Selector setup…**). A simulated chip answers, with cos² MZIs, switchable lasers and thermal crosstalk between neighbouring heaters.
@@ -399,9 +356,9 @@ To rehearse without hardware, use a dry-run voltage board, OSA **Simulate** and 
 | `<dataset>/Measurements/` | **Save latest acquisition**, batch runs | Raw CSV + `measurement.json` per record |
 | `<dataset>/coverage_report.csv` | **Analyse** | Missing pairs for every expected permutation |
 | `Results/WDM_scan/<timestamp>/` | **Evaluate Configuration** | Summary, line matrix, spectra, scan context |
-| `Results/Crosstalk_scan/Port{in}-Port{out}_{time}/` | Manual crosstalk scan | `base_setting.json`, `base_path.png`, plots, `crosstalk_dataset.csv` |
+| `Results/Crosstalk_scan/Port{in}-Port{out}_{time}/` | Hardware → Voltage scan | `base_setting.json`, `base_path.png`, plots, `crosstalk_dataset.csv` |
 | `Results/Path_calibration/` | Automatic path calibration | Same layout as a crosstalk scan |
-| `Results/Crosstalk_matrix/<time>_matrix/` | **Run matrix** | κ JSON and CSV, sweeps, heatmap, per-victim plots |
+| `<dataset>/aggressor_toggle/<time>_thermal_coupling/` | **Measure κ** (Heater dynamics) | `thermal_coupling.csv`/`.json`/`.png`, one toggle folder per pair |
 
 ### Troubleshooting
 
@@ -413,6 +370,6 @@ To rehearse without hardware, use a dry-run voltage board, OSA **Simulate** and 
 | A confirmation prompt appears | Above the 50 mA/µm² safe limit, or outside 0–5 V | Confirm once, or lower the voltage |
 | A trace shows light from the previous output | The OSA trace freshness check or optical settling needs investigation | Check that the OSA is sweeping and increase **Extra OSA settle** if needed |
 | Arduino read fails with no clean samples | Every sample flagged as a jump or above **Ceiling [ADC]** (80) | Reduce optical power or check the detector range; adjust **Jump guard [ms]** |
-| Crosstalk meter test or scan will not start | The HP 8152A stream is running | Press **Stop** on the HP 8152A page |
-| A κ cell is empty or n.s. | Pair unmeasurable, pretest saw no movement, or only one heater has resistances | Read the **Plan** output; enter both heaters' resistances |
+| HP meter test or voltage scan will not start | The HP 8152A stream is running | Press **Stop** on the HP 8152A page |
+| A thermal-coupling pair is missing | The plan could not keep the aggressor's light from the detector, or the victim did not swing the reading by 5 ADC | Read the **Plan** text and `not_measured` in `thermal_coupling.json`; check the probe's laser and output |
 | The window will not close | A scan, calibration or stream is still running | Stop it and wait for every MZI to return to 0 V |

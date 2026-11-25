@@ -189,6 +189,42 @@ class HP8152A:
             raise ValueError(f"HP 8152A returned an unsupported range: {response!r}")
         return int(round(value))
 
+    def autorange_enabled(self, channel=1):
+        """True when ``channel`` is autoranging (AR? answers 1)."""
+        with self._io_lock:
+            if not self.connected:
+                raise RuntimeError("Connect the HP 8152A before reading its autorange state")
+            if channel not in (1, 2):
+                raise ValueError("HP 8152A channel must be A or B")
+            self.instrument.write(f"CH{channel}")
+            response = self.instrument.query("AR?").strip()
+            if response not in ("0", "1"):
+                raise ValueError(f"HP 8152A returned an invalid autorange state: {response!r}")
+            return response == "1"
+
+    def set_autorange(self, channel=1, enabled=True):
+        """Enable autoranging, or hold the currently active range when disabling it.
+
+        Returns the active range after the change.  Holding the current range
+        avoids an unexpected 10 dB jump when the header Auto control is turned
+        off.
+        """
+        with self._io_lock:
+            if not self.connected:
+                raise RuntimeError("Connect the HP 8152A before changing autorange")
+            if channel not in (1, 2):
+                raise ValueError("HP 8152A channel must be A or B")
+            if enabled:
+                self.instrument.write(f"CH{channel};AR1")
+                self.channel, self.range_dbm, self._configured = channel, None, True
+            else:
+                active = self._read_range_dbm_unlocked(channel)
+                self._set_fixed_analog_range_unlocked(channel, active)
+            actual = self.autorange_enabled(channel)
+            if actual != bool(enabled):
+                raise RuntimeError(f"HP 8152A did not {'enable' if enabled else 'disable'} autoranging")
+            return self._read_range_dbm_unlocked(channel)
+
     def set_fixed_analog_range(self, channel, range_dbm):
         with self._io_lock:
             return self._set_fixed_analog_range_unlocked(channel, range_dbm)

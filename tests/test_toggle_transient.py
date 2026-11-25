@@ -191,7 +191,7 @@ class ToggleTransientTests(unittest.TestCase):
         self.assertIn("unplugged", summary[-1])
 
     def test_gui_aggressor_scan_runs_each_switch_alone_into_the_dataset(self):
-        from benes.gui.hardware import HardwareMixin
+        from benes.gui.heater_dynamics import HeaterDynamicsMixin
 
         dataset = self.folder / "Dataset"
         dataset.mkdir()
@@ -219,9 +219,9 @@ class ToggleTransientTests(unittest.TestCase):
             toggle_status_var=var(""), begin_activity=lambda *a, **k: None,
             update_activity=lambda *a, **k: None, after=lambda delay, callback: callback(),
             finish_toggle_transient=lambda *args: finished.append(args))
-        app.toggle_markers_ms = lambda: HardwareMixin.toggle_markers_ms(app)
-        app.toggle_dataset_root = lambda: HardwareMixin.toggle_dataset_root(app)
-        app.toggle_notch = lambda: HardwareMixin.toggle_notch(app)
+        app.toggle_markers_ms = lambda: HeaterDynamicsMixin.toggle_markers_ms(app)
+        app.toggle_dataset_root = lambda: HeaterDynamicsMixin.toggle_dataset_root(app)
+        app.toggle_notch = lambda: HeaterDynamicsMixin.toggle_notch(app)
         jitters = []
 
         def fake_run(meter, controller, lows, highs, half_s, cycles, stop=None, progress=None, jitter_s=0.0):
@@ -237,9 +237,9 @@ class ToggleTransientTests(unittest.TestCase):
             def start(self):
                 self.target()
 
-        with patch("benes.gui.hardware.run_toggle_transient", fake_run), \
-                patch("benes.gui.hardware.threading.Thread", Inline):
-            HardwareMixin.start_toggle_transient(app, scan=True)
+        with patch("benes.gui.heater_dynamics.run_toggle_transient", fake_run), \
+                patch("benes.gui.heater_dynamics.threading.Thread", Inline):
+            HeaterDynamicsMixin.start_toggle_transient(app, scan=True)
         self.assertEqual(runs, [({"S1.1": 0.0}, {"S1.1": 2.0}), ({"S1.2": 0.0}, {"S1.2": 2.0})])
         results, rows, folder, error, root = finished[0]
         self.assertIsNone(error)

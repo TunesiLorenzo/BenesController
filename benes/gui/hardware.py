@@ -2,7 +2,7 @@
 
 from collections import deque
 import math
-from pathlib import Path
+import json
 import socket
 from queue import Empty, Full, Queue
 import threading
@@ -13,14 +13,9 @@ from tkinter import messagebox, ttk
 from benes.core.heater_setup import BREAK_CURRENT_DENSITY, SAFE_CURRENT_DENSITY
 from benes.gui.theme import ACCENT, BG
 from benes.hardware import osa
-from benes.hardware.hp8152a import RANGES_DBM, validate_stream_rate
+from benes.hardware.hp8152a import HP8152A, RANGES_DBM, validate_stream_rate
 from benes.hardware.osa_output_switch import JDSU_CHANNELS, OUTPUTS, fiber_number
 from benes.hardware.power_meter import RANGE_TRACKING_LABELS, RANGE_TRACKING_OFF
-from benes.measurements.toggle_transient import (DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_WIDTH_HZ, draw_toggle,
-                                                 export_figure, notched_result, plan_levels,
-                                                 run_toggle_transient, save_toggle_transient,
-                                                 scan_folder, summarize, switch_folder_name,
-                                                 write_scan_summary)
 from benes.paths import app_dir
 
 
@@ -57,11 +52,13 @@ class HardwareMixin:
         meter_page = ttk.Frame(hardware_tabs)
         hp_page = ttk.Frame(hardware_tabs)
         self.newport_tab = ttk.Frame(hardware_tabs)
+        scan_page = ttk.Frame(hardware_tabs)
         hardware_tabs.add(voltage_page, text="Voltage board")
         hardware_tabs.add(osa_page, text="OSA & output switch")
         hardware_tabs.add(meter_page, text="Arduino meter")
         hardware_tabs.add(hp_page, text="HP 8152A meter")
         hardware_tabs.add(self.newport_tab, text="Newport lasers")
+        hardware_tabs.add(scan_page, text="Voltage scan")
 
         hardware = ttk.LabelFrame(voltage_page, text="Voltage controller", padding=(18, 12))
         hardware.pack(fill="x")
@@ -182,287 +179,125 @@ class HardwareMixin:
         ttk.Label(arduino, text="The selected power-meter reading is shown in yellow at the top of every tab.",
                   foreground="#9baec6").grid(row=5, column=0, columnspan=8, sticky="w", pady=(12, 0))
 
-        self.build_toggle_transient(meter_page)
         self.build_hp_meter_page(hp_page)
+        self.build_voltage_scan_page(scan_page)
 
-    def build_toggle_transient(self, page):
-        """Toggle heaters as a square wave while streaming the Arduino, and average the edges."""
-        box = ttk.LabelFrame(page, text="Heater toggle transient", padding=(18, 12))
-        box.pack(fill="both", expand=True, pady=(12, 0))
-        controls = ttk.Frame(box)
-        controls.pack(side="left", fill="y")
-        self.toggle_output_var = tk.StringVar(value="Keep current")
-        self.toggle_low_var = tk.StringVar(value="0")
-        self.toggle_high_var = tk.StringVar(value="")
-        self.toggle_half_ms_var = tk.StringVar(value="50")
-        self.toggle_cycles_var = tk.StringVar(value="200")
-        # One period of the ~41.7 Hz vibration line, so every edge lands at a random vibration phase.
-        self.toggle_jitter_ms_var = tk.StringVar(value="24")
-        self.toggle_notch_var = tk.BooleanVar(value=False)
-        self.toggle_notch_hz_var = tk.StringVar(value=", ".join(f"{value:g}" for value in DEFAULT_NOTCH_HZ))
-        self.toggle_latency_ms_var = tk.StringVar(value="1.0")
-        self.toggle_self_tau_ms_var = tk.StringVar(value="0.5")
-        self.toggle_xt_tau_ms_var = tk.StringVar(value="1.0")
-        self.toggle_last_result = None
-        self.toggle_status_var = tk.StringVar(
-            value="Streams the raw Arduino while the selected switches toggle together, then averages every edge.")
-        self.toggle_stop = None
-        self.toggle_test_running = False
-        ttk.Label(controls, text="Output (JDSU)").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(controls, textvariable=self.toggle_output_var, state="readonly", width=12,
-                     values=("Keep current",) + tuple(map(str, OUTPUTS))).grid(row=0, column=1, sticky="w", pady=2)
-        ttk.Label(controls, text="Switches to toggle").grid(row=1, column=0, sticky="nw", pady=(6, 0))
-        self.toggle_switch_list = tk.Listbox(controls, selectmode="extended", exportselection=False,
-                                             height=8, width=12)
-        for name in self.network.switches:
-            self.toggle_switch_list.insert("end", name)
-        self.toggle_switch_list.grid(row=1, column=1, sticky="w", pady=(6, 0))
-        for row, (label, variable) in enumerate((("Low [V]", self.toggle_low_var),
-                                                 ("High [V] (blank = bar cal.)", self.toggle_high_var),
-                                                 ("Half-period [ms]", self.toggle_half_ms_var),
-                                                 ("Cycles", self.toggle_cycles_var),
-                                                 ("Random extra delay [ms]", self.toggle_jitter_ms_var),
-                                                 ("Marker: edge latency [ms]", self.toggle_latency_ms_var),
-                                                 ("Marker: self-heating τ [ms]", self.toggle_self_tau_ms_var),
-                                                 ("Marker: crosstalk τ [ms]", self.toggle_xt_tau_ms_var)), start=2):
-            ttk.Label(controls, text=label).grid(row=row, column=0, sticky="w", pady=2)
-            ttk.Entry(controls, textvariable=variable, width=10).grid(row=row, column=1, sticky="w", pady=2)
-        for variable in (self.toggle_latency_ms_var, self.toggle_self_tau_ms_var, self.toggle_xt_tau_ms_var):
-            variable.trace_add("write", lambda *_: self.plot_toggle_transient(self.toggle_last_result))
-        ttk.Checkbutton(controls, text="Notch vibration [Hz]", variable=self.toggle_notch_var,
-                        command=lambda: self.plot_toggle_transient(self.toggle_last_result)).grid(
-            row=10, column=0, sticky="w", pady=2)
-        notch_entry = ttk.Entry(controls, textvariable=self.toggle_notch_hz_var, width=16)
-        notch_entry.grid(row=10, column=1, sticky="w", pady=2)
-        notch_entry.bind("<Return>", lambda _event: self.plot_toggle_transient(self.toggle_last_result))
-        notch_entry.bind("<FocusOut>", lambda _event: self.plot_toggle_transient(self.toggle_last_result))
-        buttons = ttk.Frame(controls)
-        buttons.grid(row=11, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        self.toggle_start_button = ttk.Button(buttons, text="Toggle together", style="Accent.TButton",
-                                              command=lambda: self.start_toggle_transient(scan=False))
-        self.toggle_start_button.pack(side="left")
-        self.toggle_scan_button = ttk.Button(buttons, text="Aggressor scan (each alone)",
-                                             command=lambda: self.start_toggle_transient(scan=True))
-        self.toggle_scan_button.pack(side="left", padx=(6, 0))
-        self.toggle_stop_button = ttk.Button(buttons, text="Stop", state="disabled",
-                                             command=self.stop_toggle_transient)
-        self.toggle_stop_button.pack(side="left", padx=6)
-        ttk.Label(controls, textvariable=self.toggle_status_var, wraplength=260, foreground="#9baec6").grid(
-            row=12, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        ttk.Label(controls, text="Use a fixed HP range. t = 0 is the PC write; USB and board latency add "
-                                 "about 1 ms of delay and jitter before the real edge. Markers are expectations "
-                                 "drawn on the plot, not fits. Each level lasts the half-period plus a random 0…delay, so "
-                                 "vibration locked to the toggle averages out (≥ 24 ms covers the 41.7 Hz line). "
-                                 "The notch only affects plots: saved traces stay raw, and scans also get an "
-                                 "overlay_notch.png. Data and figures go to the dataset's aggressor_toggle folder "
-                                 "(Results/Toggle_transient without a dataset).",
-                  wraplength=260, foreground="#9baec6").grid(row=13, column=0, columnspan=2, sticky="w", pady=(6, 0))
-
-        self.toggle_canvas = None
+    def hp_meter_options(self):
+        resource = self.hp_meter_resource_var.get().strip()
+        channel = self.hp_meter_channel_var.get()
+        range_text = self.hp_meter_range_var.get()
         try:
-            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-            from matplotlib.figure import Figure
-        except ImportError:
-            ttk.Label(box, text="Install matplotlib to plot the edges; results are still saved.").pack(side="left")
-            return
-        figure = Figure(figsize=(11, 4), dpi=100)
-        self.toggle_axes = figure.subplots(1, 3)
-        figure.tight_layout()
-        self.toggle_canvas = FigureCanvasTkAgg(figure, master=box)
-        self.toggle_canvas.get_tk_widget().pack(side="left", fill="both", expand=True, padx=(12, 0))
+            wavelength = float(self.hp_meter_wavelength_var.get())
+        except ValueError as error:
+            raise ValueError("Enter the HP meter wavelength in nm") from error
+        if not resource:
+            raise ValueError("Enter the HP meter VISA resource, for example GPIB0::23::INSTR")
+        if channel not in ("A", "B"):
+            raise ValueError("Select HP meter channel A or B")
+        if not math.isfinite(wavelength) or not 400 <= wavelength <= 1700:
+            raise ValueError("HP meter wavelength must be between 400 and 1700 nm")
+        if range_text != "Auto" and range_text not in tuple(map(str, RANGES_DBM)):
+            raise ValueError("Select Auto or a fixed HP meter range from the list")
+        options = {"resource": resource, "channel": channel,
+                   "wavelength_nm": wavelength,
+                   "range": range_text}
+        (app_dir() / "benes_hp8152a_config.json").write_text(
+            json.dumps(options, indent=2) + "\n", encoding="utf-8")
+        return options
 
-    def toggle_dataset_root(self):
-        """The initialized dataset folder from the Dataset tab, or None."""
-        variable = getattr(self, "dataset_folder_var", None)
-        value = variable.get().strip() if variable is not None else ""
-        return Path(value) if value and (Path(value) / "benes_dataset.json").is_file() else None
-
-    def start_toggle_transient(self, scan=False):
-        """Toggle the selected switches together, or (scan) each one alone in turn."""
+    @staticmethod
+    def open_hp_meter(options):
+        meter = HP8152A(options["resource"])
         try:
-            if self.measurement_busy() or self.toggle_test_running:
-                raise RuntimeError("Wait for the current measurement to finish")
-            if not self.controller.connected:
-                raise RuntimeError("Connect the voltage board first")
-            if not self.power_meter.connected or self.power_meter.settings["stream_format"] != "raw":
-                raise RuntimeError("Connect the Arduino with the raw optical stream first")
-            names = [self.toggle_switch_list.get(index) for index in self.toggle_switch_list.curselection()]
-            lows, highs = plan_levels(names, self.toggle_low_var.get(), self.toggle_high_var.get(),
-                                      self.controller.settings["calibration"])
-            half_s = float(self.toggle_half_ms_var.get()) / 1000
-            cycles = int(self.toggle_cycles_var.get())
-            jitter_s = float(self.toggle_jitter_ms_var.get() or 0) / 1000
-            if not math.isfinite(jitter_s) or not 0 <= jitter_s <= 5:
-                raise ValueError("Random extra delay must be between 0 and 5000 ms")
-            notch = self.toggle_notch()
-            markers = self.toggle_markers_ms()
-            if markers is not None:
-                latency, _self_tau, crosstalk_tau = markers
-                needed_ms = latency + 5 * crosstalk_tau
-                if half_s * 1000 < needed_ms and not messagebox.askyesno(
-                        "Short half-period",
-                        f"A {crosstalk_tau:g} ms crosstalk needs about {needed_ms:g} ms after each write "
-                        f"(latency + 5τ) to settle, but each level lasts {half_s * 1000:g} ms. The slow part "
-                        "will be cut off and the next edge's baseline will still be moving.\n\nRun anyway?",
-                        parent=self):
-                    return
-            output = self.toggle_output_var.get()
-            output = None if output == "Keep current" else int(output)
-            if output is not None and not self.osa_output_switch.connected:
-                raise RuntimeError("Connect the JDSU output switch, or choose Keep current")
-            self.confirm_voltage_sweep(sorted(set(lows.values()) | set(highs.values())), names=names)
-        except (OSError, RuntimeError, ValueError) as error:
-            messagebox.showerror("Toggle transient", str(error), parent=self)
+            meter.connect()
+            HardwareMixin.configure_hp_meter(meter, options)
+        except Exception:
+            meter.disconnect()
+            raise
+        return meter
+
+    @staticmethod
+    def configure_hp_meter(meter, options):
+        meter.configure(1 if options["channel"] == "A" else 2,
+                        options["wavelength_nm"],
+                        None if options["range"] == "Auto" else int(options["range"]))
+
+    def acquire_hp_meter(self, options, *, configure=True):
+        """Borrow the connected HP session, or open one for a single job."""
+        session = self.hp_meter_session
+        if session is not None:
+            saved = self.hp_meter_session_options
+            if options["resource"] != saved["resource"]:
+                raise ValueError("Disconnect the HP 8152A before changing its GPIB resource")
+            if not configure and options != saved:
+                raise ValueError("Disconnect and reconnect the HP 8152A after changing its settings")
+            if configure:
+                self.configure_hp_meter(session, options)
+            return session, lambda: self.configure_hp_meter(session, saved)
+        if configure:
+            meter = self.open_hp_meter(options)
+        else:
+            meter = HP8152A(options["resource"])
+            try:
+                meter.connect()
+            except Exception:
+                meter.disconnect()
+                raise
+        return meter, meter.disconnect
+
+    def test_hp_meter(self):
+        if self.crosstalk_running or self.hp_meter_busy:
+            self.hp_stream_status_var.set("HP meter is in use; stop the stream or current check first.")
             return
-        groups = [[name] for name in names] if scan else [names]
-        dataset_root = self.toggle_dataset_root()
-        context = {
-            "output": output if output is not None else self.osa_output_switch.routed_output,
-            "switch_states": {name: ("cross" if crossed else "bar") for name, crossed in self.network.states.items()},
-            "applied_voltages": dict(self.controller.applied_voltages),
-            "markers_ms": None if markers is None else dict(zip(("latency", "self_tau", "crosstalk_tau"), markers)),
-            "mode": "aggressor_scan" if scan else "toggle_together",
-            "jitter_ms": jitter_s * 1000,
-        }
-        self.toggle_test_running = True
-        self.toggle_stop = threading.Event()
-        for button in (self.toggle_start_button, self.toggle_scan_button):
-            button.configure(state="disabled")
-        self.toggle_stop_button.configure(state="normal")
-        run_s = half_s * (2 * cycles + 1) + cycles * jitter_s
-        total_s = run_s * len(groups)
-        self.toggle_status_var.set(f"{'Scanning' if scan else 'Toggling'} {', '.join(names)} for {total_s:.1f} s...")
-        self.begin_activity("toggle_transient", "Heater toggle transient...", total=total_s)
-        stop = self.toggle_stop
+        try:
+            options = self.hp_meter_options()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("HP meter settings", str(error), parent=self)
+            return
+        self.hp_meter_test_button.configure(state="disabled")
+        self.hp_meter_busy = "test"
+        self.refresh_hp_connection_buttons()
+        self.begin_activity("hp_meter_test", "Checking HP meter GPIB read rate...")
+        self.hp_stream_status_var.set("Checking 12 HP meter readings over GPIB...")
 
         def worker():
-            folder = error = None
-            results, rows = [], []
+            meter = None
+            release = None
+            result, error = None, None
             try:
-                if output is not None:
-                    self.osa_output_switch.select_output(output)
-                kind = "aggressor_scan" if scan else "toggle_" + "-".join(map(switch_folder_name, names))
-                folder = scan_folder(dataset_root, app_dir() / "Results", kind, context["output"])
-                for number, group in enumerate(groups):
-                    if stop.is_set():
-                        break
-                    label = "+".join(group)
-                    done_before = number * run_s
-
-                    def progress(elapsed, samples, label=label, done_before=done_before):
-                        self.after(0, lambda: self.update_activity(
-                            "toggle_transient", done=done_before + elapsed,
-                            detail=f"Toggle {label}: {elapsed:.1f}/{run_s:.1f} s, {samples:,} samples"))
-
-                    target = folder / switch_folder_name(label) if scan else folder
-                    row = {"aggressor": label, "low_v": lows[group[0]], "high_v": highs[group[0]],
-                           "folder": target.name}
-                    try:
-                        result = run_toggle_transient(
-                            self.power_meter, self.controller, {name: lows[name] for name in group},
-                            {name: highs[name] for name in group}, half_s, cycles, stop=stop, progress=progress,
-                            jitter_s=jitter_s)
-                    except Exception as failure:
-                        if not scan:
-                            raise
-                        row["error"] = str(failure)
-                        rows.append(row)
-                        continue
-                    save_toggle_transient(result, target, {**context, "aggressors": group})
-                    title = (f"Aggressor {label} · output {context['output']} · "
-                             f"{lows[group[0]]:g}↔{highs[group[0]]:g} V · half-period {half_s * 1000:g} ms")
-                    if jitter_s:
-                        title += f" + 0…{jitter_s * 1000:g} ms random"
-                    export_figure(result, target / "toggle_edges.png", markers, title)
-                    if notch is not None:
-                        filtered = notched_result(result, *notch)
-                        applied = ", ".join(f"{value:g}" for value in filtered["notch"]["freqs_hz"]) or "none"
-                        export_figure(filtered, target / "toggle_edges_notch.png", markers,
-                                      f"{title} · notch {applied} Hz")
-                    row.update(summarize(result), rising_edges=result["rising"]["count"],
-                               falling_edges=result["falling"]["count"], jump_flags=len(result["jump_indices"]))
-                    rows.append(row)
-                    results.append((label, result))
-                if scan:
-                    write_scan_summary(folder, rows, markers, notch=notch)
+                meter, release = self.acquire_hp_meter(options)
+                result = meter.sample_rate(12)
             except Exception as failure:
                 error = str(failure)
-            self.after(0, lambda: self.finish_toggle_transient(results, rows, folder, error, dataset_root))
+            finally:
+                if release is not None:
+                    try:
+                        release()
+                    except Exception as restore_error:
+                        error = error or f"Could not restore HP meter settings: {restore_error}"
+            self.after(0, lambda result=result, error=error:
+                       self.finish_hp_meter_test(result=result, error=error))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def stop_toggle_transient(self):
-        if self.toggle_stop is not None:
-            self.toggle_stop.set()
-            self.toggle_stop_button.configure(state="disabled")
-            self.toggle_status_var.set("Stopping; the switches return to their previous voltages...")
-
-    def finish_toggle_transient(self, results, rows, folder, error, dataset_root=None):
-        self.toggle_test_running = False
-        self.toggle_stop = None
-        for button in (self.toggle_start_button, self.toggle_scan_button):
-            button.configure(state="normal")
-        self.toggle_stop_button.configure(state="disabled")
-        failed = [row for row in rows if row.get("error")]
-        if error or not results:
-            message = error or "; ".join(f"{row['aggressor']}: {row['error']}" for row in failed) or "Stopped"
-            self.finish_activity("toggle_transient", "Heater toggle transient failed")
-            self.toggle_status_var.set(f"Failed: {message}" + (f". Partial results: {folder}" if folder else ""))
-            if error or failed:
-                messagebox.showerror("Toggle transient", message, parent=self)
+    def finish_hp_meter_test(self, result=None, error=None):
+        self.hp_meter_busy = None
+        self.refresh_hp_connection_buttons()
+        self.hp_meter_test_button.configure(state="normal")
+        if error:
+            self.finish_activity("hp_meter_test", "HP meter check failed")
+            self.hp_stream_status_var.set(f"HP meter check failed: {error}")
+            messagebox.showerror("HP meter check failed", error, parent=self)
             return
-        label, result = results[-1]
-        period_us = result["sample_period_s"] * 1e6
-        detail = (f"{len(results)} run(s); last ({label}): {len(result['values']):,} samples at {period_us:.1f} µs, "
-                  f"{result['rising']['count']} rising / {result['falling']['count']} falling edges")
-        jumps = sum(row.get("jump_flags") or 0 for row in rows)
-        if jumps:
-            detail += f"; {jumps} jump flags (HP range changes?)"
-        if failed:
-            detail += f"; failed: {', '.join(row['aggressor'] for row in failed)}"
-        where = "dataset" if dataset_root is not None else "Results (no initialized dataset)"
-        self.toggle_status_var.set(f"{detail}. Saved to {where}: {folder}")
-        self.finish_activity("toggle_transient", f"Heater toggle transient: {detail}")
-        self.toggle_last_result = result
-        self.toggle_last_label = label
-        self.plot_toggle_transient(result)
-
-    def toggle_markers_ms(self):
-        """(latency, self-heating τ, crosstalk τ) in ms, or None while a field is not a valid number."""
-        try:
-            values = tuple(float(variable.get()) for variable in (
-                self.toggle_latency_ms_var, self.toggle_self_tau_ms_var, self.toggle_xt_tau_ms_var))
-        except ValueError:
-            return None
-        return values if all(math.isfinite(value) and value >= 0 for value in values) else None
-
-    def toggle_notch(self):
-        """(frequencies, width) when the notch box is ticked; raises ValueError on a bad list."""
-        if not self.toggle_notch_var.get():
-            return None
-        text = self.toggle_notch_hz_var.get().replace(";", ",")
-        freqs = tuple(float(part) for part in text.replace(" ", ",").split(",") if part.strip())
-        if not freqs or not all(math.isfinite(value) and value > 0 for value in freqs):
-            raise ValueError("Notch frequencies must be positive numbers, e.g. 41.75, 83.5, 167")
-        return freqs, DEFAULT_NOTCH_WIDTH_HZ
-
-    def plot_toggle_transient(self, result):
-        if self.toggle_canvas is None or result is None:
-            return
-        title = getattr(self, "toggle_last_label", None)
-        try:
-            notch = self.toggle_notch()
-        except ValueError:
-            notch = None
-        if notch is not None:
-            result = notched_result(result, *notch)
-            applied = ", ".join(f"{value:g}" for value in result["notch"]["freqs_hz"]) or "none"
-            title = f"{title or ''} · notch {applied} Hz".strip(" ·")
-            if result["notch"]["skipped_hz"]:
-                title += f" (skipped {', '.join(f'{value:g}' for value in result['notch']['skipped_hz'])}: toggle harmonic)"
-        draw_toggle(self.toggle_axes, result, self.toggle_markers_ms(), colors={"rise": ACCENT}, title=title)
-        self.toggle_canvas.figure.tight_layout()
-        self.toggle_canvas.draw_idle()
+        valid = result["valid_values_dbm"]
+        detail = (f"HP meter: {result['rate_hz']:.1f} GPIB reads/s; "
+                  f"{len(valid)}/{result['samples']} numeric readings")
+        if valid:
+            detail += f"; latest {valid[-1]:.2f} dBm"
+        else:
+            detail += ". Check optical input or range before scanning."
+        self.hp_stream_status_var.set(detail)
+        self.finish_activity("hp_meter_test", detail)
 
     def build_hp_meter_page(self, page):
         controls = ttk.LabelFrame(page, text="HP 8152A optical power meter", padding=(18, 12))
@@ -507,6 +342,12 @@ class HardwareMixin:
         ttk.Label(controls, text="Rate sets the requested GPIB read cadence. The meter's 2/8 Hz filter limits "
                   "optical response; the achieved read rate appears below.", wraplength=660).grid(
             row=4, column=0, columnspan=6, sticky="w", pady=(10, 0))
+        self.hp_meter_test_button = ttk.Button(controls, text="Test reading and GPIB read rate",
+                                                command=self.test_hp_meter)
+        self.hp_meter_test_button.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Label(controls, text="12 triggered readings with the settings above; the HP filter is 8 Hz off, "
+                  "2 Hz on, so the GPIB rate is not the optical bandwidth.", wraplength=440).grid(
+            row=5, column=2, columnspan=4, sticky="w", pady=(10, 0))
 
         self.hp_connection_status_var = tk.StringVar(value="HP 8152A disconnected")
         ttk.Label(page, textvariable=self.hp_connection_status_var).pack(anchor="w", pady=(10, 0))
@@ -551,6 +392,104 @@ class HardwareMixin:
         self.hp_connect_button.configure(state="disabled" if busy or self.hp_meter_session is not None else "normal")
         self.hp_disconnect_button.configure(state="normal" if not busy and self.hp_meter_session is not None
                                             else "disabled")
+        self.refresh_header_hp_range_controls()
+
+    def refresh_header_hp_range_controls(self):
+        """Enable the compact range controls shown beside the global power readout."""
+        if not hasattr(self, "global_hp_range_down_button"):
+            return
+        available = self.hp_meter_session is not None and self.hp_meter_busy is None
+        state = "normal" if available else "disabled"
+        self.global_hp_range_down_button.configure(state=state)
+        self.global_hp_range_up_button.configure(state=state)
+        self.global_hp_autorange_check.configure(state=state)
+        if self.hp_meter_session is None:
+            self.global_hp_range_var.set("HP range —")
+
+    def show_header_hp_range(self, range_dbm):
+        """Update active range text without changing the Auto/fixed setting."""
+        if not hasattr(self, "global_hp_range_var") or range_dbm is None:
+            return
+        mode = "auto, " if self._global_hp_autorange_actual else ""
+        self.global_hp_range_var.set(f"HP {mode}{int(range_dbm):+d} dBm")
+
+    def change_header_hp_range(self, step):
+        """Move the active HP range by one 10 dB step and leave it fixed."""
+        if step not in (-1, 1):
+            raise ValueError("Range step must be -1 or +1")
+        if self.hp_meter_session is None:
+            messagebox.showerror("HP range", "Connect the HP 8152A first.", parent=self)
+            return
+        if self.hp_meter_busy or self.measurement_busy():
+            messagebox.showinfo("HP range", "Wait for the current measurement or HP operation to finish.", parent=self)
+            return
+        meter = self.hp_meter_session
+        options = self.hp_meter_session_options
+        channel = 1 if options["channel"] == "A" else 2
+        self.hp_meter_busy = "range control"
+        self.refresh_hp_connection_buttons()
+        self.global_hp_range_var.set("HP range changing…")
+
+        def worker():
+            try:
+                current = meter.read_range_dbm(channel)
+                target_index = RANGES_DBM.index(current) + step
+                if not 0 <= target_index < len(RANGES_DBM):
+                    raise ValueError(f"HP range is already at {current:+d} dBm")
+                target = RANGES_DBM[target_index]
+                meter.set_fixed_analog_range(channel, target)
+                actual = meter.read_range_dbm(channel)
+                error = None
+            except Exception as failure:
+                actual, error = None, str(failure)
+            self.after(0, self.finish_header_hp_range_action, actual, False, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_header_hp_autorange(self):
+        """Apply the header Auto checkbox, holding the active range when switched off."""
+        desired = bool(self.global_hp_autorange_var.get())
+        if self.hp_meter_session is None or self.hp_meter_busy or self.measurement_busy():
+            self.global_hp_autorange_var.set(self._global_hp_autorange_actual)
+            messagebox.showinfo("HP autorange", "Connect the meter and wait for the current measurement to finish.",
+                                parent=self)
+            return
+        meter = self.hp_meter_session
+        options = self.hp_meter_session_options
+        channel = 1 if options["channel"] == "A" else 2
+        self.hp_meter_busy = "range control"
+        self.refresh_hp_connection_buttons()
+        self.global_hp_range_var.set("HP autorange changing…")
+
+        def worker():
+            try:
+                actual = meter.set_autorange(channel, desired)
+                error = None
+            except Exception as failure:
+                actual, error = None, str(failure)
+            self.after(0, self.finish_header_hp_range_action, actual, desired, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_header_hp_range_action(self, range_dbm, autorange, error):
+        self.hp_meter_busy = None
+        if error is None:
+            self._global_hp_autorange_actual = bool(autorange)
+            self.global_hp_autorange_var.set(bool(autorange))
+            setting = "Auto" if autorange else str(int(range_dbm))
+            self.hp_meter_range_var.set(setting)
+            self.hp_meter_session_options = {**self.hp_meter_session_options, "range": setting}
+            try:
+                self.hp_meter_options()  # persist the header choice with the rest of the HP settings
+            except (OSError, ValueError) as save_error:
+                error = f"Range changed, but its setting was not saved: {save_error}"
+            self.show_header_hp_range(range_dbm)
+        else:
+            self.global_hp_autorange_var.set(self._global_hp_autorange_actual)
+            self.global_hp_range_var.set("HP range error")
+        self.refresh_hp_connection_buttons()
+        if error:
+            messagebox.showerror("HP range", error, parent=self)
 
     def connect_hp_meter(self):
         if self.hp_meter_busy or self.hp_meter_session is not None:
@@ -584,6 +523,10 @@ class HardwareMixin:
             self.hp_connection_status_var.set(f"HP 8152A connection failed: {error}")
             messagebox.showerror("HP 8152A connection failed", error, parent=self)
         else:
+            self._global_hp_autorange_actual = options["range"] == "Auto"
+            self.global_hp_autorange_var.set(self._global_hp_autorange_actual)
+            if options["range"] != "Auto":
+                self.show_header_hp_range(int(options["range"]))
             self.hp_connection_status_var.set(f"HP 8152A connected on {options['resource']}")
         self.refresh_global_detector_status()
 
@@ -611,6 +554,8 @@ class HardwareMixin:
         self.hp_meter_session_options = None
         self.bnc_reference = None
         self.hp_meter_busy = None
+        self._global_hp_autorange_actual = False
+        self.global_hp_autorange_var.set(False)
         self.refresh_hp_connection_buttons()
         self.hp_connection_status_var.set("HP 8152A disconnected" if error is None else
                                           f"HP 8152A disconnect failed: {error}")

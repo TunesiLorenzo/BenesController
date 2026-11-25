@@ -17,20 +17,21 @@ from benes.hardware.voltage_controller import BenesVoltageController
 from benes.measurements.arduino_hp_range import DEFAULT_HIGH_ADC, DEFAULT_LOW_ADC
 from benes.measurements.wdm_comb import WDMPlan, line_powers
 from benes.gui.bench import BenchMixin
-from benes.gui.calibration import (DETECT_OSA, DETECT_POWER_METER, METER_ARDUINO_HP, METER_HP, METER_NEW,
+from benes.gui.calibration import (DETECT_OSA, DETECT_POWER_METER, METER_ARDUINO_HP, METER_HP,
                                    METER_VIA_JDSU, CalibrationMixin)
-from benes.gui.crosstalk import CrosstalkMixin
 from benes.gui.dataset import DatasetMixin
 from benes.gui.hardware import HardwareMixin
+from benes.gui.heater_dynamics import HeaterDynamicsMixin
 from benes.gui.mapping import MappingMixin
 from benes.gui.routing import RoutingMixin
 from benes.gui.spectra import SpectraMixin
+from benes.gui.voltage_scan import VoltageScanMixin
 from benes.gui.wdm import WDMMixin
 from benes.paths import app_dir
 
 
-class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMixin, CrosstalkMixin,
-               CalibrationMixin, WDMMixin, DatasetMixin, tk.Tk):
+class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, SpectraMixin, MappingMixin,
+               VoltageScanMixin, CalibrationMixin, WDMMixin, DatasetMixin, tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Beneš • 6 × 6 route explorer")
@@ -77,7 +78,7 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.crosstalk_data_source = None
         self.crosstalk_data_unit = None
         self.crosstalk_result_folder = None
-        self.active_scan_kind = "Thermal crosstalk scan"
+        self.active_scan_kind = "Voltage scan"
         # Switches clicked to 0 V; they route as cross, the chip's unbiased state.
         self.zero_volt_switches = set()
         self.mzi_calibration_running = False
@@ -152,6 +153,9 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.hp_meter_channel_var = tk.StringVar(value=hp_settings.get("channel", "A"))
         self.hp_meter_wavelength_var = tk.StringVar(value=str(hp_settings.get("wavelength_nm", 1550)))
         self.hp_meter_range_var = tk.StringVar(value=hp_settings.get("range", "Auto"))
+        self.global_hp_autorange_var = tk.BooleanVar(value=self.hp_meter_range_var.get() == "Auto")
+        self._global_hp_autorange_actual = self.global_hp_autorange_var.get()
+        self.global_hp_range_var = tk.StringVar(value="HP range —")
         self.hp_stream_hz_var = tk.StringVar(value="5")
         # How MZI calibration and the crosstalk matrix read a probe (set in the MZI calibration tab).
         self.detection_method_var = tk.StringVar(value=DETECT_OSA)
@@ -184,6 +188,22 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.global_power_label = ttk.Label(detector_strip, textvariable=self.route_arduino_var,
                                             foreground=POWER_METER_COLOR, font=("Segoe UI", 11, "bold"))
         self.global_power_label.pack(side="right")
+        self.global_hp_range_controls = ttk.Frame(detector_strip)
+        self.global_hp_range_controls.pack(side="right", padx=(8, 12))
+        ttk.Label(self.global_hp_range_controls, textvariable=self.global_hp_range_var,
+                  foreground="#9baec6").pack(side="left", padx=(0, 5))
+        self.global_hp_range_down_button = ttk.Button(
+            self.global_hp_range_controls, text="-10 dB", width=7,
+            command=lambda: self.change_header_hp_range(-1))
+        self.global_hp_range_down_button.pack(side="left")
+        self.global_hp_range_up_button = ttk.Button(
+            self.global_hp_range_controls, text="+10 dB", width=7,
+            command=lambda: self.change_header_hp_range(1))
+        self.global_hp_range_up_button.pack(side="left", padx=(4, 0))
+        self.global_hp_autorange_check = ttk.Checkbutton(
+            self.global_hp_range_controls, text="Auto", variable=self.global_hp_autorange_var,
+            command=self.toggle_header_hp_autorange)
+        self.global_hp_autorange_check.pack(side="left", padx=(6, 0))
         self.detection_method_var.trace_add(
             "write", lambda *_: (self.refresh_global_detector_status(), self.request_idle_osa_continuous()))
         self.detection_meter_var.trace_add("write", lambda *_: self.refresh_global_detector_status())
@@ -217,11 +237,11 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         # Each tab fills the window when it fits and scrolls when the window is smaller.
         tabs = []
-        for text in ("Routing", "Hardware", "MZI calibration", "Thermal crosstalk", "Dataset coverage"):
+        for text in ("Routing", "Hardware", "MZI calibration", "Heater dynamics", "Dataset coverage"):
             scroller = ScrollableFrame(self.notebook, background=BG)
             self.notebook.add(scroller, text=text)
             tabs.append(scroller.inner)
-        (self.route_tab, self.hardware_tab, self.calibration_tab, self.crosstalk_tab, self.dataset_tab) = tabs
+        (self.route_tab, self.hardware_tab, self.calibration_tab, self.heater_dynamics_tab, self.dataset_tab) = tabs
 
         self.build_routing_tab()
         # The Newport panel is a page of the hardware tab, which sets ``newport_tab``.
@@ -230,7 +250,7 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
                                           detach=self.detach_newport,
                                           on_change=lambda: self.draw())
         self.newport_panel.pack(fill="both", expand=True)
-        self.build_crosstalk_tab()
+        self.build_heater_dynamics_tab()
         self.build_calibration_tab()
         self.build_dataset_tab()
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -254,6 +274,8 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
             detail = "OSA connected" if ready else "OSA not connected"
             color = OSA_COLOR if ready else "#ff6b6b"
             self.global_power_label.pack_forget()
+            if hasattr(self, "global_hp_range_controls"):
+                self.global_hp_range_controls.pack_forget()
             if hasattr(self, "osa_samples_strip") and not self.osa_samples_strip.winfo_manager():
                 self.osa_samples_strip.pack(fill="x")
         else:
@@ -269,10 +291,14 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
             color = POWER_METER_COLOR if ready else "#ff6b6b"
             if not self.global_power_label.winfo_manager():
                 self.global_power_label.pack(side="right")
+            if hasattr(self, "global_hp_range_controls") and not self.global_hp_range_controls.winfo_manager():
+                self.global_hp_range_controls.pack(side="right", padx=(8, 12), before=self.global_power_label)
             if hasattr(self, "osa_samples_strip"):
                 self.osa_samples_strip.pack_forget()
         self.global_detector_status_var.set(detail)
         self.global_detector_status.configure(foreground=color)
+        if hasattr(self, "refresh_header_hp_range_controls"):
+            self.refresh_header_hp_range_controls()
 
     def record_osa_sampled_powers(self, wave, power, output):
         """Retain one acquired trace per physical output for the sampled-power header."""
@@ -395,6 +421,11 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, SpectraMixin, MappingMix
         return accepted[0]
 
     def close(self):
+        if getattr(self, "toggle_test_running", False):
+            messagebox.showinfo("Heater dynamics",
+                                "Stop the heater dynamics measurement and wait for the heaters to be restored first.",
+                                parent=self)
+            return
         if self.osa_live_stop is not None:
             self.stop_osa_live()
             messagebox.showinfo("OSA recording", "Stopping after the current read. Close again when the CSV is complete.", parent=self)

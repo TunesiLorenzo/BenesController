@@ -30,8 +30,8 @@ benes/
     app.py            main window: shared state, notebook, lifecycle
     theme.py          colours and ttk style
     widgets.py        scrollable containers
-    routing.py, hardware.py, spectra.py, mapping.py, crosstalk.py,
-    calibration.py, wdm.py, dataset.py
+    routing.py, hardware.py, spectra.py, mapping.py, voltage_scan.py,
+    calibration.py, heater_dynamics.py, wdm.py, dataset.py
                       one mixin per tab or dialog, combined into BenesApp
 tests/                unittest suite
 ```
@@ -67,8 +67,8 @@ the Arduino sampler from the voltage-board signal and check the heater current
 limit.
 
 The UI is organized by workflow: **Routing**, **Hardware**, **MZI
-calibration**, **Thermal crosstalk**, and **Dataset coverage**. Hardware separates the voltage board, OSA
-and its output selector, Arduino meter, HP 8152A meter and Newport lasers into sub-tabs so every control
+calibration**, **Heater dynamics**, and **Dataset coverage**. Hardware separates the voltage board, OSA
+and its output selector, Arduino meter, HP 8152A meter, Newport lasers and the voltage scan into sub-tabs so every control
 remains visible on a laptop display.
 
 At startup the app tries to connect every instrument in the background, one at
@@ -88,8 +88,8 @@ default request is 5 Hz; **Apply read rate** changes the cadence while streaming
 (0.1–100 Hz). The status reports the achieved transfer rate, which may be lower
 than requested. **Stop** closes the connection and restores the meter's previous
 settings. Invalid or out-of-range readings appear as such in the table and as
-gaps in the plot. The meter settings are shared with Thermal crosstalk, and the
-stream must stop before a crosstalk meter test or scan can start. The GPIB read
+gaps in the plot. The stream must stop before **Test reading and GPIB read rate**
+or a voltage scan can start. The GPIB read
 cadence does not change the meter's 2/8 Hz optical low-pass filter.
 For remote range diagnosis, turn the lasers off in Newport controls and press
 **Test -60 dBm range** on the HP page. The app tries each 10 dB step toward
@@ -399,7 +399,7 @@ whole voltage list before starting: one break-limit voltage stops the run, and
 all over-safe voltages are approved in a single prompt. Switches without a
 J peak/V value only have the 0–5 V confirmation.
 
-The **X axis** selector above the Crosstalk-tab plots switches every response
+The **X axis** selector above the voltage-scan plots switches every response
 plot, including rescans and the saved PNGs, between commanded voltage and
 heater power in mW. Switches with no resistance stay in volts. All controls and
 scan limits remain in volts, and `base_setting.json` records both resistances
@@ -407,16 +407,16 @@ used for each scanned switch. Runs saved before R total was recorded plot as
 V²/R. The voltage board has no readback, so power is computed from the
 commanded voltage, not measured.
 
-The **Thermal crosstalk** tab can scan several switches in sequence along the
+**Hardware → Voltage scan** can scan several switches in sequence along the
 input and output selected in Routing. It reads them with the detection chosen in
-the MZI calibration tab, as the κ matrix does: the OSA, or the **HP 8152A**,
+the MZI calibration tab: the OSA, or the **HP 8152A**,
 **Arduino** or **Arduino + HP BNC** power meter with only the selected input's
 laser lit and the JDSU routed to the selected output. Select switches with Ctrl
 or Shift, enter the lower and upper voltage limits, step, and settling time,
 then start the scan. The HP power meter
 defaults to `GPIB0::23::INSTR`, channel A, 1550 nm and autoranging. Select a
 fixed dBm range if the meter's automatic range changes are unsuitable. **Test
-reading and GPIB read rate** measures 12 triggered readings and reports the
+reading and GPIB read rate** (HP 8152A page) measures 12 triggered readings and reports the
 observed GPIB read rate and count of numeric values; no-voltage scan is started.
 This transfer rate is not the optical sampling bandwidth: the meter's low-pass
 filter is 8 Hz with filtering off or 2 Hz with filtering on. Its GPIB readings
@@ -434,11 +434,11 @@ switch is measured, its voltage-board output is set to 0 V, including when a
 measurement fails. Keep the optical input and unselected switches fixed during
 the scan.
 
-Before starting a crosstalk scan, choose the input and destination in **Route
+Before starting a voltage scan, choose the input and destination in **Route
 explorer**. You can also mark the output ports connected to the **Power Meter**
 and **OSA** with separate colored rings. These port selections and the current
-switch states are saved with each scan. Enter an optional scan comment in the
-**Thermal crosstalk** tab. The application automatically creates
+switch states are saved with each scan. Enter an optional scan comment on the
+**Voltage scan** page. The application automatically creates
 `Results/Crosstalk_scan/Port{input}-Port{output}_{dateTime}/` and saves
 `base_setting.json`, a compact `base_path.png` diagram, one PNG plot per
 measured switch, and `crosstalk_dataset.csv` with the comment. The folder uses
@@ -462,8 +462,6 @@ reaches that output in only one of the MZI's states (bright) and leaves
 elsewhere in the other (dark). All other MZIs remain at 0 V (the default cross
 state), unless the probe explicitly needs an already calibrated MZI at bar to
 reach the detector. Saved cross voltages are not applied as background biases.
-**Power Meter (New)** uses the joint table method below and makes no assumption
-about an uncalibrated MZI's state at 0 V.
 
 Choose the detection method in the shared header above the tabs. The MZI calibration tab keeps the detector-specific meter and laser settings:
 
@@ -474,12 +472,9 @@ Choose the detection method in the shared header above the tabs. The MZI calibra
 - **Power meter · one laser at a time**: the Newport 9016 lights one input at a
   time, so the meter reading comes only from the probed input. This is much
   faster than the OSA. Choose **HP 8152A** (GPIB optical readings),
-  **Arduino + HP BNC** (Arduino readings with GPIB range control), or
-  **Power Meter (New)** (HP 8152A readings with joint routing-table calibration
-  below). HP settings are in Thermal crosstalk; Arduino settings
-  are in Hardware. The **HP 8152A meter** hardware page has **Connect**
+  or **Arduino + HP BNC** (Arduino readings with GPIB range control). HP and Arduino settings are in Hardware. The **HP 8152A meter** hardware page has **Connect**
   and **Disconnect** controls; a connected meter is shared with HP streams,
-  tests, crosstalk scans, and MZI calibration. Choose where the meter is connected:
+  tests, voltage scans, and MZI calibration. Choose where the meter is connected:
   **JDSU common (any output)**, or a fixed **Output n**. Each input has its own
   Newport slot. The bays are reversed by default (slot 1 feeds input 6, slot 6
   feeds input 1). **Laser settle** is the wait after confirming the active laser
@@ -503,7 +498,7 @@ Afterwards the lasers and the HP settings return to how they were; the JDSU
 stays on the reference output. The chip route is not changed, so the present
 switch states must carry light from that input to that output. The reference
 lasts until either device disconnects. The HP is set to a fixed range, beginning
-with the range chosen in Thermal crosstalk (or the currently reported range if
+with the range chosen on the HP 8152A page (or the currently reported range if
 set to Auto). Each MZI gets one forward Arduino voltage sweep. At any point
 below the low ADC limit (default 7) or at/above the high limit (default 75),
 the heater is held while GPIB changes the HP fixed range by 10 dB. After a
@@ -533,77 +528,7 @@ the known GPIB range for this conversion and ignores the Arduino jump flag,
 which a real square-wave optical signal can also set. Use **Arduino + HP BNC**
 for adaptive fixed-range Arduino sampling within a single voltage sweep.
 
-### Power Meter (New)
-
-**Power Meter (New)** performs one self-contained calibration of all 12 MZIs,
-producing one cross and one bar voltage per switch. It uses the HP 8152A on the
-JDSU common port, with exactly one Newport input laser on at a time. Each laser
-keeps its fixed physical input and wavelength. Integrated optical power is
-sufficient; the run does not require an OSA or wavelength-resolved readings.
-No logical state is assigned to an uncalibrated heater at 0 V.
-
-Connect the voltage board, Newport controller, HP meter and JDSU; keep all
-mapped laser TECs on. Initialize a dataset, select **Power meter → Power Meter
-(New) → JDSU common (any output)**, set the allowed voltage interval and heater
-settle time, then press **Calibrate complete cross/bar table**. The run handles
-source measurements, initialization, refinement, verification and saving.
-Selected-MZI sweeps are disabled for this method because the shared table is
-optimized together. Existing saved voltages are optional starting hints.
-
-The automatic stages are:
-
-1. Measure all-lasers-off detector background/noise, then check usable light
-   from every input separately.
-2. Coarsely scan heaters in V² and fit resolved fringe responses to initialize
-   two voltage candidates. External minima at this stage do not establish
-   cross/bar labels.
-3. Optimize the 24 table entries across routing configurations that exercise
-   both states and input arms of every switch. The objective is wrong-output
-   power divided by measured total output power. Sufficient received power is
-   required, so lost illumination cannot appear successful. Voltages must work
-   across several routes instead of exploiting cancellation on one path.
-4. Use bounded local scans and fitted proposals to refine the entries. Repeat
-   until the largest voltage change is at most **converged at [V]** (default
-   0.05 V), within **max rounds** (default 6). A bounded automatic restart can
-   replace a stalled candidate table within the run budget.
-5. Verify cross/bar labels, both states and input arms of each switch, all 36
-   input/output routes, and complete routing configurations withheld from the
-   optimization. The **Pass margin [dB]** sets required output discrimination.
-   Only a converged table passing every required check replaces the saved
-   calibration, in one atomic update.
-
-A whole voltage scan holds its input laser and JDSU output fixed, avoiding a
-selector change at each voltage. Full-output measurements supply initialization
-and verification evidence; refinement reuses selected leakage outputs where
-supported. Actual duration depends on configured laser/output settling and
-meter latency. The live view reports the actual selected input, output and
-measurement phase. Plots show measured wrong-output routing loss; cross and bar
-loss curves are independent measurements, not `1 − loss` complements. Values
-shown before successful verification are provisional.
-
-The HP is read in linear Watts internally and converted to mW. Previous display
-units are restored after each reading. Raw signed samples remain recorded;
-missing and out-of-range readings are never replaced by zero. Unavailable
-readings are retried on the same selected output. Recognized standard 81521B
-head uncertainty is included when grading routing isolation near zero power.
-
-The dataset calibration folder contains `pm_checkpoint.json`,
-`pm_calibration.json`, measured routing/search diagnostics and exported sweep
-results. **Stop** preserves partial measurements and returns heaters to 0 V;
-full-run cleanup switches laser emission off while leaving TECs on. Resume with
-**Resume Power Meter (New) run...**, keeping the same pin mapping, detection
-setup and fixed input wavelength mapping. Version 3 `joint_table_v3`
-checkpoints are supported; checkpoints from the removed adaptive-null method
-cannot be resumed. Failed or interrupted runs leave the previous saved table
-in place.
-
-One shared voltage pair may fail if wavelength dependence or neighboring
-heater states shift an MZI response too far. Verification samples several
-backgrounds and withheld configurations; it does not prove exact optimum
-operation for every possible permutation. A run that cannot establish a
-consistent table reports its failed checks rather than saving uncertain values.
-
-For the other calibration methods, the **Calibrate** box and the **Probe** column of the MZIs table update whenever
+The **Calibrate** box and the **Probe** column of the MZIs table update whenever
 these settings change. They show which MZIs are visible and how each one is
 probed, for example `In 1 → Out 5, bright when cross; S2.1 at bar`. For an MZI
 that cannot be seen, they show where to move the detector. A fixed output sees
@@ -644,9 +569,12 @@ their previous states and all MZIs return to 0 V. Results are saved as
 Each sweep is fitted with T = offset + A·(1 + cos(π·x/x_π + φ₀))/2. Here x is
 the heater power (V² when the heater resistance is unknown). Power changes
 little near a maximum or a null. The fit is retained for analysis; setpoints
-use the brightest and darkest measured points across the entire sweep. The OSA
+use the first adjacent bright and dark turning points encountered as voltage
+increases. This keeps both states on one half-fringe instead of mixing extrema
+from different periods. The OSA
 uses two-line contrast when both lines were measured, and a meter uses optical
-power. An MZI whose
+power. If the sweep does not contain a detectable adjacent pair, extraction
+falls back to the global measured extremes. An MZI whose
 reading changes by less than 3 dB is rejected. This usually means the wrong
 input is lit or the detector is on the wrong output. Every MZI returns to 0 V at
 the end, also after **Stop** or an error. Runs are saved in the dataset's
@@ -671,39 +599,54 @@ also needs OSA **Simulate** and a dry-run JDSU. A simulated chip answers. It
 has cos² MZIs, a laser per input that can be switched on and off, and thermal
 crosstalk between neighbouring heaters.
 
-### Thermal crosstalk matrix
+### Heater dynamics and thermal coupling
 
-**Crosstalk matrix (automatic)** in the Thermal crosstalk tab uses the detection
-method chosen in the MZI calibration tab. It also uses the voltage limits, step
-and settle time under **Sweep**, shared with the single-switch scan. Select aggressors and victims, then
-press **Plan** to see which pairs can be measured. A pair cannot be measured when
-every probe of the victim passes through the aggressor, because the aggressor
-would then switch the light itself. For each victim the app:
+The **Heater dynamics** tab (it can also run in its own window) separates the
+two ways a heater moves the light of another MZI. Its current lifts the ground it
+shares with the other heaters of its stage at once (electrical). Its heat
+arrives over tens to hundreds of milliseconds (thermal).
 
-1. applies a probe whose lit path avoids the aggressors, holding at most two
-   calibrated MZIs at bar;
-2. sweeps the victim, fits its cos² response, and biases it at the swept point
-   nearest quadrature;
-3. sweeps each aggressor. **Path reference sweep** (on by default) first repeats
-   that aggressor sweep with the victim at its bright extreme. Both sweeps share
-   the path factor from the aggressor heating the other MZIs on the path. The
-   victim's fit gives its own response at both biases, so the path factor
-   cancels even when the bright point is not exactly at the maximum. This
-   doubles the aggressor sweeps.
+- **Heater toggle transient** toggles heaters as a square wave with the Arduino
+  streaming and averages every edge. The switch list leaves out the MZIs on the
+  light path to the measured output.
+- **Heater impulse response** uses the same output, aggressor selection and
+  voltage levels, but applies short high-level pulses separated by a configurable
+  recovery interval. It aligns the raw Arduino A0 stream at every pulse-on write,
+  subtracts each pulse's pre-edge baseline, averages the response, and shows the
+  early electrical feature beside the full thermal tail. Use a recovery of about
+  five thermal time constants and bias the victim near optical quadrature so its
+  power is locally proportional to phase/temperature. Results include the raw trace, event markers,
+  averaged CSV, settings/summary JSON and plot; the optional vibration notch only
+  changes the displayed/exported notched plot. The shortest supported pulse is
+  2 ms, and t = 0 remains the PC write rather than the physical board edge.
+  After the driven pulses, **Baseline periods** holds every aggressor at its low
+  voltage while repeating the same period and PC writes. Its averaged response
+  is overlaid in orange, and its raw/averaged files are saved under
+  `noise_baseline/`; set the count to zero to skip this control.
+- **Predicted electrical jump** computes the ground jump at the output from the
+  heater circuit and the MZI calibration fits, beside the measured steps of a
+  saved aggressor scan.
+- **Thermal coupling κ** biases each victim at quadrature through a probe that
+  keeps the aggressor's own light from the detector (leak order, as planned by
+  `mzi_probing.plan_crosstalk`), measures the slope per mW of victim heater
+  power, and toggles each aggressor between its calibrated states. The step at
+  the edge is the ground drop (compared with the circuit); the settled step
+  adds the heat. κ = (settled − circuit ground drop) / aggressor ΔP, with a
+  fitted time constant τ per pair and κ summarized per stage distance. With
+  **Validate at opposite quadrature**, every toggle is repeated on the adjacent
+  half-fringe: the local slope and raw ADC step must both reverse sign while the
+  equivalent-power sign remains unchanged. **Complete
+  κ batch** selects every MZI as victim and aggressor and starts all measurable
+  same/adjacent-stage pairs in one operation.
+  Results go to `aggressor_toggle/<time>_thermal_coupling/`. Each pair also gets
+  `calibration_movement.png` when a matching cold calibration is available; it
+  places the circuit and measured equivalent-power movements directly on the
+  victim's cold MZI curve.
 
-The fit turns the victim's power into a phase shift. κ is the slope of that
-phase shift against aggressor heater power, divided by the victim's own phase
-per heater power. It is the share of the aggressor's heater power that the
-victim effectively feels. A victim that changes the reading by less than 3 dB,
-or cannot be fitted, is skipped and its pairs are marked `!`. The **κ matrix**
-tab shows the live heatmap, which also marks pairs that were not measured and
-why. The **Victims** tab shows each victim's sweeps, fit, bias and phase-shift
-curves. Results go to
-`Results/Crosstalk_matrix/<time>_matrix/`: `crosstalk_matrix.json`,
-`crosstalk_matrix.csv` (κ, aggressor rows × victim columns),
-`crosstalk_sweeps.csv`, the heatmap, and one plot per victim. κ is reported
-only when both heaters have resistances, or both have none, so that the two
-drives are in the same unit.
+The κ-matrix sweep that used to live in a Thermal crosstalk tab counted the
+ground drop of same-stage pairs as heat and has been removed. Saved
+`*_matrix` runs can still be condensed with `crosstalk_analysis` and
+`crosstalk_victim_plots` (see *Offline crosstalk-matrix analysis*).
 
 ### In-place calibration
 
@@ -722,7 +665,7 @@ every configuration is then set through the circuit. See
 - With the Newport controller connected, clicking an input also toggles the laser of the slot feeding it and selects or clears the input to match; a red **LASER ON** ring marks lit inputs. A laser whose TEC is off is not turned on. With the JDSU connected, clicking an output also routes the JDSU to it.
 - Thin dashed lines in the input's colour show where possible crosstalk leaves the unused port of each switch and travels through downstream switches. These paths are illustrative; their optical power is not measured by the diagram.
 - Click an **output**, or choose an output above the diagram, to enumerate every physical path between the selected ports.
-- With the Arduino and HP meters connected, set a BNC dBm reference at a steady optical level. The top of the Routing tab then refreshes optical power in dBm alongside the A0 ADC mean and current HP range. A reading is retried if the HP range changes during its sample window. The actual refresh rate depends on the HP GPIB range-query time.
+- With the Arduino and HP meters connected, set a BNC dBm reference at a steady optical level. The global header then refreshes optical power in dBm alongside the A0 ADC mean and current HP range. Direct HP mode also shows A0 whenever the Arduino is connected. The header's **-10 dB** and **+10 dB** buttons move to an adjacent fixed HP range; **Auto** enables autoranging, and clearing it holds the range that is active at that moment. These controls pause and are rejected while a measurement owns either instrument. A BNC reading is retried if the HP range changes during its sample window. The actual refresh rate depends on the HP GPIB and Arduino sampling times.
 - The route list gives the required switch states: **=** means straight; **X** means cross. Switches absent from a route may have either state.
 - Select a path to highlight it in green. The overlay checkbox shows all alternatives with dashed lines. Click **Apply path (drive bar/cross)** to send that path's required MZIs to their calibrated bar or cross voltages.
 - Use **Keep complete output permutation** to choose how an alternative path is applied: off drives its MZIs and sets every other MZI to 0 V; on finds the compatible full configuration with the fewest state changes while preserving every current input→output connection. The latter reports an error when no such configuration exists.

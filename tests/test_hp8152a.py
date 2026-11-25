@@ -46,6 +46,40 @@ class FakeManager:
 
 
 class HP8152ATests(unittest.TestCase):
+    def test_autorange_state_is_read_on_the_requested_channel(self):
+        instrument = FakeInstrument()
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument))
+        meter.connect()
+        self.assertFalse(meter.autorange_enabled(2))
+        self.assertEqual(instrument.writes[-1], "CH2")
+        instrument.settings["AR?"] = "1"
+        self.assertTrue(meter.autorange_enabled(1))
+        instrument.settings["AR?"] = "?"
+        with self.assertRaises(ValueError):
+            meter.autorange_enabled(1)
+
+    def test_autorange_control_enables_or_holds_the_active_range(self):
+        class RangeInstrument(FakeInstrument):
+            def write(self, command):
+                super().write(command)
+                if command.endswith("AR1"):
+                    self.settings["AR?"] = "1"
+                elif ";AR0;RNG " in command:
+                    self.settings["AR?"] = "0"
+                    channel = command.split("CH", 1)[1].split(";", 1)[0]
+                    self.settings[f"RNG? {channel}"] = command.split(",", 1)[1].removesuffix("DBM")
+
+        instrument = RangeInstrument()
+        instrument.settings["RNG? 1"] = "-40"
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        self.assertEqual(meter.set_autorange(1, True), -40)
+        self.assertTrue(meter.autorange_enabled(1))
+        self.assertIsNone(meter.range_dbm)
+        self.assertEqual(meter.set_autorange(1, False), -40)
+        self.assertFalse(meter.autorange_enabled(1))
+        self.assertEqual(meter.range_dbm, -40)
+
     def test_head_lower_range_metadata_is_only_inferred_for_a_known_standard_head(self):
         self.assertEqual(specified_power_floor_mw("HEWLETT PACKARD,81521B,2827G01846,0"), 1e-8)
         self.assertEqual(specified_power_floor_mw("HP81521B"), 1e-8)

@@ -405,7 +405,7 @@ class DatasetMixin:
         self.evaluate_button.configure(state="disabled")
         self.set_osa_reading(True)
         self.claim_osa_lasers(True)
-        for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.crosstalk_tab):
+        for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.heater_dynamics_tab):
             self.set_tab_state(tab, "disabled")
         self.dataset_metrics_table.delete(*self.dataset_metrics_table.get_children())
         self.refresh_dataset_scan_views(root)
@@ -785,7 +785,7 @@ class DatasetMixin:
         self.evaluate_button.configure(state="normal")
         self.set_osa_reading(False)
         self.claim_osa_lasers(False)
-        for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.crosstalk_tab):
+        for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.heater_dynamics_tab):
             self.set_tab_state(tab, "normal")
         self.power_down_after("dataset")
         if error:

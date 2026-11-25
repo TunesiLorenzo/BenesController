@@ -21,6 +21,10 @@ DARK_TIE_DB = 1.0
 FIT_TRUST_FRACTION = 0.15
 # The measured extreme is selected within this phase of a fitted null.
 EXTREME_WINDOW_RAD = math.pi / 4
+# A fringe turn is confirmed when the reading moves back by this share of the swing.
+TURN_FRACTION = 0.5
+# A lobe cut by the sweep's end counts when it reaches this outer share of the swing.
+EDGE_FRACTION = 1 / 3
 LIGHT_TOLERANCE, LIGHT_POLL_S, LIGHT_MAX_READS = 0.1, 0.2, 25
 
 
@@ -261,6 +265,58 @@ def fitted_extremes(fit, xs, points):
     return bright[1], min(near, key=lambda item: (item[1].power, item[0]))[1]
 
 
+def first_adjacent_extremes(points, value, linear):
+    """The first bright and dark turning points that are adjacent in the sweep, or None.
+
+    A turn is confirmed once the reading moves back by TURN_FRACTION of the full
+    swing, so noise inside a lobe cannot split it. A lobe touching either end of
+    the sweep may be cut off mid-slope; it counts only if it reaches the outer
+    EDGE_FRACTION of the swing (in dB for a dark lobe of linear power).
+    """
+    points = sorted(points, key=lambda point: point.voltage)
+    values = [value(point) for point in points]
+    high, low = max(values), min(values)
+    swing = high - low
+    if len(points) < 2 or swing <= 0:
+        return None
+    rise = TURN_FRACTION * swing
+
+    def outer(kind, index):
+        level = values[index]
+        if kind == "bright":
+            return level >= high - EDGE_FRACTION * swing
+        if linear and low > 0:
+            depth, extinction = 10 * math.log10(high / level), 10 * math.log10(high / low)
+            return depth >= (1 - EDGE_FRACTION) * extinction
+        return level <= low + EDGE_FRACTION * swing
+
+    turns = []
+    hi = lo = 0
+    trend = None
+    for index, level in enumerate(values):
+        if level > values[hi]:
+            hi = index
+        if level < values[lo]:
+            lo = index
+        if trend != "down" and values[hi] - level >= rise:
+            turns.append(("bright", hi))
+            trend, lo = "down", index
+        elif trend != "up" and level - values[lo] >= rise:
+            turns.append(("dark", lo))
+            trend, hi = "up", index
+    # The last lobe has no confirming retreat, so it is an edge lobe.
+    if trend == "down" and lo > turns[-1][1] and outer("dark", lo):
+        turns.append(("dark", lo))
+    elif trend == "up" and hi > turns[-1][1] and outer("bright", hi):
+        turns.append(("bright", hi))
+    if turns and turns[0][1] == 0 and not outer(*turns[0]):
+        turns.pop(0)
+    if len(turns) < 2:
+        return None
+    found = {kind: points[index] for kind, index in turns[:2]}
+    return found["bright"], found["dark"]
+
+
 def extract_calibration(probe, points, xs, unit="mW", x_unit="mW",
                         min_extinction_db=DEFAULT_MIN_EXTINCTION_DB) -> MZISweep:
     """Extract cross/bar voltages from measured sweep extremes and an optional fit."""
@@ -282,9 +338,11 @@ def extract_calibration(probe, points, xs, unit="mW", x_unit="mW",
         raise ValueError(f"{probe.name}: only {extinction:.1f} dB change at output {probe.output + 1}; "
                          f"check that input {probe.input + 1} is lit and the detector is on that output")
     # Save actual optical extrema from the sweep. A cosine fit can describe the
-    # fringe for analysis, but must not move a commanded state away from the
-    # brightest or darkest reading. Only exact ties prefer the lower voltage.
-    bright = _extreme(measured, value, True)
-    dark = _extreme(measured, value, False)
+    # fringe for analysis, but must not move a commanded state away from a
+    # measured reading. The states are the first adjacent bright/dark pair, so
+    # both sit on the lowest-power half-fringe; the global extremes are used only
+    # when the sweep shows no such pair.
+    pair = first_adjacent_extremes(measured, value, not contrast)
+    bright, dark = pair if pair else (_extreme(measured, value, True), _extreme(measured, value, False))
     cross, bar = (bright, dark) if probe.bright_crossed else (dark, bright)
     return MZISweep(probe, points, cross, bar, extinction, fit, unit)

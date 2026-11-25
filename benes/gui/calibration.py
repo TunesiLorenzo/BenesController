@@ -17,7 +17,6 @@ from benes.gui.theme import (ACCENT, BG, CAL_STATUS, CHECK_SHORT, OSA_COLOR, PAN
 from benes.gui.widgets import VerticalScrolledFrame
 from benes.hardware import osa
 from benes.hardware.laser_bank import LaserBank
-from benes.hardware.hp8152a import specified_power_uncertainty_mw
 from benes.hardware.osa_output_switch import OUTPUTS, fiber_number
 from benes.measurements.calibration_analysis import CalibrationAnalysisError, find_calibration_files
 from benes.measurements.calibration_scan import scan_voltages
@@ -31,10 +30,6 @@ from benes.measurements.laser_calibration import (DEFAULT_PASS_DB, CalibrationSt
 from benes.measurements.mzi_characterization import (OSALineDetector, PowerMeterDetector, dbm_to_mw,
                                                      mw_to_dbm, run_calibration, save_calibration)
 from benes.measurements.mzi_probing import plan_calibration
-from benes.measurements.pm_calibration import (DEFAULT_MAX_ROUNDS, DEFAULT_TOLERANCE_V, PMCalibrationRun,
-                                               load_pm_checkpoint, run_pm_calibration, save_pm_calibration,
-                                               save_pm_checkpoint)
-from benes.measurements.pm_convergence import ConvergenceHistory, draw_convergence
 from benes.measurements.power_route_check import (plan_route_checks, run_power_route_check,
                                                    save_power_route_check)
 from benes.measurements.calibration_compare import AGREE_RAD, compare_runs, load_run, table_rows, write_comparison
@@ -49,8 +44,6 @@ PATHS_PRIMARY = "Primary"
 PATHS_ALTERNATIVE = "Alternative"
 METER_HP = "HP 8152A"
 METER_ARDUINO_HP = "Arduino + HP BNC"
-# Reads the HP 8152A like METER_HP; calibration optimizes one shared routing table.
-METER_NEW = "Power Meter (New)"
 METER_VIA_JDSU = "JDSU common (any output)"
 
 
@@ -74,9 +67,8 @@ class CalibrationMixin:
         ttk.Label(controls, text="MZI CALIBRATION", foreground=ACCENT,
                   font=("Segoe UI", 10, "bold")).pack(anchor="w")
         ttk.Label(controls, wraplength=330, text=(
-            "Choose OSA or power-meter calibration below. Power Meter (New) starts from arbitrary MZI "
-            "states and jointly minimizes routing leakage for the complete cross/bar table, then verifies routing "
-            "before saving. The other methods use the probe plan shown below.")).pack(anchor="w", pady=(4, 10))
+            "Choose OSA or power-meter calibration below. Every method uses the probe plan shown below: "
+            "one lit input, one detected output and one swept MZI.")).pack(anchor="w", pady=(4, 10))
 
         self.build_detection_frame(controls)
 
@@ -142,15 +134,12 @@ class CalibrationMixin:
         self.cal_all_button = ttk.Button(calibrate, text="Calibrate all visible MZIs", style="Accent.TButton",
                                          command=self.start_complete_calibration)
         self.cal_all_button.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        self.cal_resume_button = ttk.Button(calibrate, text="Resume Power Meter (New) run...",
-                                            command=self.resume_pm_new_calibration)
-        self.cal_resume_button.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self.cal_reextract_button = ttk.Button(calibrate, text="Re-extract saved calibration…",
                                                command=self.reextract_saved_calibration)
-        self.cal_reextract_button.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.cal_reextract_button.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self.cal_compare_button = ttk.Button(calibrate, text="Compare two calibrations…",
                                              command=self.compare_saved_calibrations)
-        self.cal_compare_button.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.cal_compare_button.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
         checks = ttk.LabelFrame(controls, text="State checks", padding=10)
         checks.pack(fill="x", pady=(12, 0))
@@ -199,10 +188,9 @@ class CalibrationMixin:
 
         views = ttk.Notebook(results)
         views.pack(fill="both", expand=True)
-        table_page, matrix_page, overlay_page, sweep_page, power_route_page, convergence_page = (
-            ttk.Frame(views) for _ in range(6))
+        table_page, matrix_page, overlay_page, sweep_page, power_route_page = (
+            ttk.Frame(views) for _ in range(5))
         views.add(table_page, text="MZIs")
-        views.add(convergence_page, text="Convergence")
         views.add(sweep_page, text="Sweeps")
         views.add(matrix_page, text="Output matrix")
         views.add(overlay_page, text="OSA overlay")
@@ -212,11 +200,6 @@ class CalibrationMixin:
         self.cal_overlay_page = overlay_page
         self.cal_sweep_page = sweep_page
         self.cal_power_route_page = power_route_page
-        self.cal_convergence_page = convergence_page
-        self.cal_convergence = None
-        self.cal_convergence_hint = ttk.Label(
-            convergence_page, text="A Power Meter (New) run plots its routing leakage converging here.")
-        self.cal_convergence_hint.place(relx=0.5, rely=0.5, anchor="center")
         style = ttk.Style(self)
         style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT, rowheight=24)
         style.configure("Treeview.Heading", background="#263650", foreground=TEXT, font=("Segoe UI", 9, "bold"))
@@ -331,7 +314,7 @@ class CalibrationMixin:
                   foreground="#9baec6").grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Label(meter, text="Meter").grid(row=0, column=0, sticky="w")
         ttk.Combobox(meter, textvariable=self.detection_meter_var,
-                     values=(METER_HP, METER_ARDUINO_HP, METER_NEW),
+                     values=(METER_HP, METER_ARDUINO_HP),
                      state="readonly", width=20).grid(row=0, column=1, sticky="w", padx=(10, 0))
         ttk.Label(meter, text="Meter on").grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Combobox(meter, textvariable=self.detection_position_var,
@@ -365,24 +348,6 @@ class CalibrationMixin:
             "Individual ADC samples are integers; their mean can be decimal. HP settings are in "
             "Thermal crosstalk; Arduino settings are in Hardware.")).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        new = ttk.Frame(meter)
-        new.grid(row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.pm_new_rounds_var = tk.StringVar(value=str(DEFAULT_MAX_ROUNDS))
-        self.pm_new_tolerance_var = tk.StringVar(value=f"{DEFAULT_TOLERANCE_V:g}")
-        ttk.Label(new, text="Power Meter (New): max rounds").grid(row=0, column=0, sticky="w")
-        ttk.Entry(new, textvariable=self.pm_new_rounds_var, width=5).grid(row=0, column=1, sticky="w", padx=(6, 0))
-        ttk.Label(new, text="converged at [V]").grid(row=1, column=0, sticky="w", pady=(2, 0))
-        ttk.Entry(new, textvariable=self.pm_new_tolerance_var, width=5).grid(row=1, column=1, sticky="w",
-                                                                            padx=(6, 0), pady=(2, 0))
-        ttk.Label(new, foreground="#9baec6", wraplength=320, text=(
-            "Power Meter (New) calibrates the complete shared cross/bar table with one fixed input laser "
-            "on at a time. It measures background noise, finds initial fringe candidates, then jointly "
-            "minimizes wrong-output power across routing configurations. It saves all 24 voltages together "
-            "after convergence, cross/bar checks, all 36 routes and withheld configurations pass. "
-            "0 V has no assumed logical state. The pass margin grades routing checks. Selected-MZI sweeps, "
-            "probe paths and OSA state checks do not apply.")).grid(
-                row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
         def show_meter(*_):
             if self.detection_method_var.get() == DETECT_POWER_METER:
                 meter.grid()
@@ -394,9 +359,6 @@ class CalibrationMixin:
 
     def power_meter_method(self):
         return self.detection_method_var.get() == DETECT_POWER_METER
-
-    def pm_new_method(self):
-        return self.power_meter_method() and self.detection_meter_var.get() == METER_NEW
 
     def detection_ports(self):
         """0-based (inputs, outputs) the chosen detection can light and read."""
@@ -424,20 +386,8 @@ class CalibrationMixin:
         inputs, outputs = self.detection_ports()
         self.cal_plan = plan_calibration(self.network, inputs=inputs, outputs=outputs,
                                          known=self.calibrated_switches(), alternative=self.alternative_paths())
-        self.cal_single_button.configure(state="disabled" if self.pm_new_method() else "normal")
-        self.cal_all_button.configure(text="Calibrate complete cross/bar table" if self.pm_new_method()
-                                      else "Calibrate all visible MZIs")
-        if self.pm_new_method():
-            self.cal_plan_var.set(
-                "Joint table calibration: measure sources, initialize all switches, minimize wrong-output "
-                "power, then verify the complete table before saving.")
-            for name, row in self.cal_rows.items():
-                row["probe"] = "shared routing table; multiple inputs and configurations"
-                if row["status"] == "hidden":
-                    row["status"] = "pending"
-                self.show_calibration_row(name)
-            self.show_selected_probe()
-            return
+        self.cal_single_button.configure(state="normal")
+        self.cal_all_button.configure(text="Calibrate all visible MZIs")
         for name, row in self.cal_rows.items():
             probe = self.cal_plan.probe_for(name)
             row["probe"] = (probe.describe() if probe is not None else
@@ -459,9 +409,7 @@ class CalibrationMixin:
         self.cal_power_route_suspects = set()
         name = self.cal_switch_var.get()
         probe = None if self.cal_plan is None else self.cal_plan.probe_for(name)
-        if self.pm_new_method():
-            self.cal_probe_var.set("Use Calibrate complete cross/bar table. All switches are optimized together.")
-        elif probe is not None:
+        if probe is not None:
             self.cal_probe_var.set(f"Probe: {probe.describe()}.")
         elif self.cal_plan is not None:
             self.cal_probe_var.set(f"{name} is not visible: {self.cal_plan.unreachable.get(name, '')}.")
@@ -665,8 +613,8 @@ class CalibrationMixin:
                                             result.method))
         table.pack(fill="both", expand=True, padx=10, pady=(10, 4))
         ttk.Label(window, wraplength=680, text=(
-            "* differs from the voltages in use. \"measured\": the brightest and darkest "
-            "optical readings in the saved sweep set the voltages. "
+            "* differs from the voltages in use. \"measured\": the first adjacent bright and dark "
+            "turning points in the saved sweep set the voltages. "
             "Apply saves the new voltages and "
             "re-sends the Routing tab's switch states.")).pack(anchor="w", padx=10)
 
@@ -857,37 +805,19 @@ class CalibrationMixin:
             raise RuntimeError("Connect the Newport laser controller in Hardware → Newport lasers first")
         if self.newport_panel.busy:
             raise RuntimeError("Wait for the Newport command to finish")
-        if meter_name == METER_NEW and not via_jdsu:
-            raise ValueError("Power Meter (New) reads every output: set Meter on to the JDSU common port")
-        if meter_name in (METER_HP, METER_NEW):
+        if meter_name == METER_HP:
             if self.hp_meter_busy:
                 raise RuntimeError("Stop the HP meter stream or test first")
             options = self.hp_meter_options()
             context["hp_meter"] = options
-            context["hp_power_readout"] = "linear_watts" if meter_name == METER_NEW else "dbm"
+            context["hp_power_readout"] = "dbm"
 
             def open_hp():
                 release = None
                 try:
                     meter, release = self.acquire_hp_meter(options)
-                    read = meter.read_mw_or_none if meter_name == METER_NEW else lambda: dbm_to_mw(meter.read_dbm_or_none())
+                    read = lambda: dbm_to_mw(meter.read_dbm_or_none())
                     reader = detector(read, self.laser_bank, "mW", meter_name)
-                    if meter_name == METER_NEW:
-                        reader.allow_negative_readings = True
-                        reader.head_id, reader.power_uncertainty, reader.metadata_error = "", None, ""
-                        try:
-                            channel = getattr(meter, "channel", None)
-                            if channel not in (1, 2):
-                                channel = 1 if options["channel"] == "A" else 2
-                            reader.head_id = str(meter.read_head_id(channel) or "")
-                            reader.power_uncertainty = specified_power_uncertainty_mw(
-                                reader.head_id, options["wavelength_nm"])
-                        except Exception as failure:
-                            reader.head_id, reader.power_uncertainty = "", None
-                            reader.metadata_error = str(failure)
-                        context.update(hp_head_id=reader.head_id,
-                                       hp_power_uncertainty_mw=reader.power_uncertainty,
-                                       hp_head_metadata_error=reader.metadata_error)
                     return reader, release
                 except BaseException:
                     if release is not None:
@@ -1212,9 +1142,6 @@ class CalibrationMixin:
                          wavelengths, half_window, simulate, pass_db, settle_s, leaves_zero=False)
 
     def start_single_calibration(self):
-        if self.pm_new_method():
-            self.start_complete_calibration()
-            return
         name = self.cal_switch_var.get()
         self.start_calibration([name], f"single_{name.replace('.', '_')}", self.cal_save_var.get(), verify=False)
 
@@ -1225,9 +1152,6 @@ class CalibrationMixin:
         return self.cal_paths_var.get() == PATHS_ALTERNATIVE
 
     def start_calibration(self, names, kind, save, verify):
-        if self.pm_new_method():
-            self.start_pm_new_calibration(names, kind, save)
-            return
         # Only the run over every MZI turns the bench off at its end; the lasers stay on between routines.
         complete = kind == "complete"
         alternative = self.alternative_paths()
@@ -1348,431 +1272,6 @@ class CalibrationMixin:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def resume_pm_new_calibration(self):
-        """Continue an interrupted Power Meter (New) run from its checkpoint."""
-        path = filedialog.askopenfilename(parent=self, title="Power Meter (New) checkpoint",
-                                          filetypes=[("Calibration checkpoint", "pm_checkpoint.json")])
-        if not path:
-            return
-        try:
-            context, run = load_pm_checkpoint(path)
-            names = context["names"]
-            pending = bool(getattr(run, "pending_commit", False))
-            if (context.get("kind") != "complete_pm_new" or run.saved
-                    or (run.converged or len(run.changes) >= max(context["max_rounds"],
-                                                                 int(self.pm_new_rounds_var.get()))) and not pending):
-                raise ValueError("This checkpoint has no remaining calibration rounds")
-            if not self.pm_new_method():
-                raise ValueError("Select Power Meter (New) in Detection before resuming")
-            self.start_pm_new_calibration(names, "complete", True, resume=(Path(path), context, run))
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            messagebox.showerror("Cannot resume calibration", str(error), parent=self)
-
-    def start_pm_new_calibration(self, names, kind, save, resume=None):
-        """Optimize one full shared table; save only after complete verification."""
-        names, kind, save, complete = list(self.network.switches), "complete", True, True
-        try:
-            if self.mzi_calibration_running:
-                raise RuntimeError("A calibration is already running")
-            setup = self.detection_setup()
-            wavelengths = {str(source): value for source, value in self.calibration_wavelengths().items()
-                           if math.isfinite(value) and value > 0}
-            if resume is None:
-                voltages, settle_s, pass_db = self.calibration_settings()
-                rounds = int(self.pm_new_rounds_var.get())
-                tolerance = float(self.pm_new_tolerance_var.get())
-            else:
-                _, saved_context, saved_run = resume
-                voltages = saved_context["voltages_v"]
-                settle_s = saved_context["settle_s"]
-                pass_db = saved_context["label_margin_db"]
-                # A resume may extend the round budget from the GUI field.
-                rounds = max(saved_context["max_rounds"], int(self.pm_new_rounds_var.get()))
-                saved_context["max_rounds"] = rounds
-                tolerance = saved_context["tolerance_v"]
-                if saved_context.get("method") != "joint_table_v3":
-                    raise ValueError("This checkpoint uses the previous power-meter calibration method; start a new run")
-                if saved_context.get("fixed_input_wavelengths_nm", {}) != wavelengths:
-                    raise ValueError("Input wavelength mapping changed since this run")
-                if set(saved_context["names"]) != set(self.network.switches):
-                    raise ValueError("The checkpoint does not match this MZI network")
-                if saved_context["switch_pins"] != self.controller.settings["mapping"]:
-                    raise ValueError("Voltage-board pin mapping changed since this run")
-                if saved_context.get("hp_power_readout") != setup["context"].get("hp_power_readout"):
-                    raise ValueError("HP meter readout semantics changed since this checkpoint; start a new calibration run")
-                for key in ("detection", "meter", "meter_position", "newport_slot_per_input",
-                            "jdsu_channel_map", "hp_meter"):
-                    if saved_context.get(key) != setup["context"].get(key):
-                        raise ValueError(f"Detection setting changed since this run: {key}")
-                if saved_context.get("inputs") != list(setup["inputs"]) or saved_context.get("outputs") != list(setup["outputs"]):
-                    raise ValueError("Available input or output ports changed since this run")
-            if not 2 <= rounds <= 10:
-                raise ValueError("Use 2 to 10 rounds for complete table convergence")
-            if not math.isfinite(tolerance) or tolerance < 0.01:
-                raise ValueError("The convergence tolerance must be at least the board resolution (0.01 V)")
-            if len(voltages) < 3:
-                raise ValueError("Joint table calibration needs at least three sweep voltages")
-            dataset_root = self.calibration_dataset_root() if resume is None else None
-            # The optimizer may request any hardware-resolved voltage inside
-            # the interval. Approve the whole interval before starting a worker.
-            planned = self.pm_new_voltage_plan(voltages)
-            self.confirm_voltage_sweep(planned, names=names)
-            self.calibration_plot_support()
-        except (ImportError, OSError, RuntimeError, ValueError, tk.TclError) as error:
-            messagebox.showerror("MZI calibration unavailable", str(error), parent=self)
-            return
-        kind = f"{kind}_pm_new"
-        calibration = self.controller.settings["calibration"]
-        start = ({name: {"cross": value["cross"], "bar": value["straight"]} for name, value in calibration.items()
-                  if value["cross"] is not None and value["straight"] is not None} if resume is None else None)
-        self.cal_power_route_preview = False
-        self.cal_power_route_suspects = set()
-        context = saved_context if resume is not None else {
-            "kind": kind, "method": "joint_table_v3", **setup["context"],
-            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "comment": self.cal_comment_var.get().strip(), "unit": "fraction", "save_requested": save,
-            "fixed_input_wavelengths_nm": wavelengths,
-            "voltages_v": list(voltages), "settle_s": settle_s, "max_rounds": rounds,
-            "tolerance_v": tolerance, "label_margin_db": pass_db, "label_tests": complete,
-            "background": "joint optimization across complete routing configurations; "
-                          "0 V has no assumed logical state",
-            "switch_pins": dict(self.controller.settings["mapping"]),
-            "names": list(names), "inputs": list(setup["inputs"]), "outputs": list(setup["outputs"]),
-            "calibration_before": {name: dict(value) for name, value in calibration.items()},
-        }
-        try:
-            folder = create_calibration_folder(app_dir(), kind, dataset_root) if resume is None else resume[0].parent
-            checkpoint = folder / "pm_checkpoint.json"
-            run = PMCalibrationRun() if resume is None else saved_run
-            if resume is None:
-                save_pm_checkpoint(checkpoint, context, run)
-        except OSError as error:
-            messagebox.showerror("MZI calibration unavailable", str(error), parent=self)
-            return
-        self.mzi_calibration_running = True
-        self.calibration_stop_event = stop_event = threading.Event()
-        self.cal_pass_db = pass_db
-        self.cal_job_verdicts = {}
-        self.cal_pm_failures = {}
-        self.cal_pm_raw_profile = None
-        self.cal_pm_raw_readings = {}
-        self.cal_mzi_total = rounds * len(names)
-        self.cal_mzi_finished = sum(len(sweeps) for sweeps in run.rounds)
-        self.cal_sweep_total = len(voltages)
-        self.cal_unit = "fraction"
-        self.cal_arduino_log = False
-        self.cal_reference_lines = False
-        self.cal_hp_bnc_overlay = False
-        self.cal_hp_bnc_context = None
-        self.begin_activity("calibration", "Calibrating the complete shared cross/bar table...",
-                            self.cal_mzi_total * len(voltages) + 1)
-        self.cal_mzi_progress.configure(maximum=self.cal_mzi_total, value=self.cal_mzi_finished)
-        self.cal_mzi_progress_var.set(f"Sweeps completed: {self.cal_mzi_finished}/{self.cal_mzi_total}")
-        self.cal_sweep_progress.configure(maximum=len(voltages), value=0)
-        self.cal_sweep_progress_var.set(f"Sweep points completed: 0/{len(voltages)}")
-        if complete:
-            self.remember_bench("calibration")
-        self.set_calibration_controls(True)
-        self.claim_detection(setup, True)
-        for name in names:
-            self.cal_rows[name]["checks"] = []
-        if resume is not None:
-            for name, result in run.results.items():
-                row = self.cal_rows[name]
-                saved_result = (run.saved and calibration[name]["cross"] == result.cross.voltage and
-                                calibration[name]["straight"] == result.bar.voltage)
-                row.update(status="calibrated" if saved_result else "pending", cross=result.cross.voltage,
-                           bar=result.bar.voltage, extinction=result.extinction_db)
-                self.show_calibration_row(name)
-        self.start_pm_convergence(names, tolerance)
-        self.cal_status_var.set(f"Power Meter (New): up to {rounds} round(s) with {self.detection_summary()}...")
-        after = lambda function: lambda *args: self.after(0, lambda: function(*args))
-
-        def worker():
-            error, stopped, save_error = None, False, None
-            try:
-                detector, close = setup["open"]()
-                try:
-                    for key in ("hp_head_id", "hp_power_uncertainty_mw", "hp_head_metadata_error"):
-                        if key in setup["context"]:
-                            context[key] = setup["context"][key]
-                    run_pm_calibration(
-                        self.controller, detector, self.network, voltages, settle_s, start=start, names=list(names),
-                        max_rounds=rounds, tolerance_v=tolerance, label_margin_db=pass_db,
-                        label_tests=complete, save=save, run=run,
-                        input_wavelengths_nm={int(source): value for source, value in wavelengths.items()},
-                        on_round=after(self.pm_new_round_started), on_step=after(self.calibration_probe_started),
-                        on_point=after(self.calibration_point),
-                        on_progress=after(self.pm_new_progress), on_failure=after(self.pm_new_failure),
-                        on_result=after(lambda result: self.calibration_switch_done(result, False)),
-                        on_label_test=after(self.pm_new_label_test), on_labels=after(self.pm_new_labels),
-                        on_snapshot=after(self.pm_new_snapshot), stop_event=stop_event,
-                        on_checkpoint=lambda current: save_pm_checkpoint(checkpoint, context, current))
-                finally:
-                    close()
-            except CalibrationStopped:
-                stopped = True
-            except Exception as failure:
-                error = str(failure)
-            status = "stopped" if stopped else "failed" if error else "complete"
-            try:
-                save_pm_calibration(folder, {**context, "status": status, "error": error}, run)
-            except Exception as failure:
-                save_error = str(failure)
-            note = self.pm_new_summary(run)
-            self.after(0, lambda: (self.pm_new_finished(run), self.save_pm_convergence(folder),
-                                   self.cal_view.update(note=note),
-                                   self.finish_calibration(setup, error, stopped, folder, save_error, complete)))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    @staticmethod
-    def pm_new_voltage_plan(voltages):
-        """Every reachable 0.01 V setting, including the zero-volt cleanup."""
-        values = tuple(float(value) for value in voltages)
-        if not values or not all(math.isfinite(value) and value >= 0 for value in values):
-            raise ValueError("Joint table calibration requires finite, nonnegative sweep voltages")
-        lower, upper = math.ceil(min(values) * 100 - 1e-8), math.floor(max(values) * 100 + 1e-8)
-        if upper - lower < 2:
-            raise ValueError("Use a voltage interval containing at least three distinct 0.01 V settings")
-        return tuple(sorted({0.0, *(value / 100 for value in range(lower, upper + 1))}))
-
-    def pm_new_summary(self, run):
-        if not run.rounds:
-            return "Power Meter (New): no search finished; voltages not saved"
-        text = (f"Power Meter (New): {len(run.rounds)} round(s), "
-                + ("converged" if run.converged else "not converged")
-                + (f", last change {run.changes[-1]:.2f} V" if run.changes and math.isfinite(run.changes[-1]) else ""))
-        if run.labels:
-            last = run.labels[-1]
-            text += ("; labels resolved" if last.resolved
-                     else f"; labels unresolved ({last.remaining} assignment(s))")
-            if last.suspects:
-                text += f"; possibly part-way: {', '.join(last.suspects)}"
-        missing = [name for name in self.network.switches if name not in run.estimates]
-        if missing:
-            text += f"; no voltages for {', '.join(missing)}"
-        text += "; routing verified" if run.verified else "; routing NOT verified"
-        text += "; voltages saved" if run.saved else "; voltages NOT saved"
-        failed = sum(not check.get("passed", False) for check in run.checks)
-        if failed:
-            text += f"; {failed} failed verification check(s)"
-        if run.warnings:
-            text += f"; {len(run.warnings)} warning(s) in pm_calibration.json"
-        failures = getattr(self, "cal_pm_failures", {})
-        if failures:
-            text += "; failed: " + "; ".join(f"{name}: {message}" for name, message in list(failures.items())[:2])
-        elif run.warnings:
-            _, name, message = run.warnings[0]
-            text += f"; first warning: {name}: {message}"
-        return text
-
-    def pm_new_progress(self, event):
-        """Expose real source/output reads and the current joint-calibration phase."""
-        name = event.get("name")
-        phase = event.get("phase", "discovery")
-        source, output, voltage = event.get("input"), event.get("output"), event.get("voltage")
-        phase_text = {"laser": "waiting for laser", "background": "applying routing configuration",
-                      "discovery": "discovering response", "refine": "refining null",
-                      "offset": "measuring detector background", "initialization": "initializing fringe candidates",
-                      "joint_refine": "minimizing wrong-output power", "verification": "verifying cross/bar and routes",
-                      "validation": "checking withheld routing configurations", "restart": "restarting table optimization",
-                      "raw_read": "reading raw power"}.get(phase, phase)
-        detail = f"{name or 'Calibration'}: {phase_text}"
-        if source is not None:
-            detail += f" · In {source + 1}"
-        if voltage is not None:
-            detail += f" at {voltage:.2f} V"
-        if event.get("candidate") is not None:
-            detail += f" · candidate {event['candidate']}"
-            if event.get("candidates") is not None:
-                detail += f"/{event['candidates']}"
-        if output is not None:
-            detail += f" · Out {output + 1}"
-        if phase == "raw_read":
-            power, status = event.get("power_mw"), event.get("status", "valid")
-            valid = (status == "valid" and power is not None and math.isfinite(power) and power >= 0)
-            cell = (f"{mw_to_dbm(power):.1f}" if valid and power > 0 else "0 mW" if valid else
-                    f"{power:.4g} mW" if status == "zero_offset" and power is not None and math.isfinite(power) else
-                    "reading…" if status == "reading" else "retrying" if status == "retry" else
-                    "< range" if status == "under_range" else "invalid")
-            detail += f": {cell}" + (" dBm" if valid and power > 0 else "")
-            if event.get("attempt") is not None:
-                detail += f" (attempt {event['attempt']}"
-                if event.get("total_attempts") is not None:
-                    detail += f"/{event['total_attempts']}"
-                detail += ")"
-            key = (name, source, voltage, event.get("context"), event.get("profile_id"))
-            if getattr(self, "cal_pm_raw_profile", None) != key:
-                self.cal_pm_raw_profile = key
-                self.cal_pm_raw_readings = {}
-            if source is not None and output is not None:
-                self.cal_pm_raw_readings[output] = cell
-                self.cal_matrix.delete(*self.cal_matrix.get_children())
-                self.cal_matrix_title.set(
-                    f"{name}: raw discovery/readout, In {source + 1}" +
-                    (f", {voltage:.2f} V" if voltage is not None else "") +
-                    " (partial; no normalized objective)")
-                for port in range(self.network.size):
-                    cells = ["—"] * self.network.size
-                    cells[source] = self.cal_pm_raw_readings.get(port, "pending")
-                    self.cal_matrix.insert("", "end", values=[f"Out {port + 1}", *cells, "—"])
-        elif phase in ("discovery", "refine", "initialization", "joint_refine", "verification", "validation"):
-            # A new profile can revisit an identical voltage after a background
-            # change. Never mix its partial readings with an earlier profile.
-            self.cal_pm_raw_profile = None
-            self.cal_pm_raw_readings = {}
-        self.cal_status_var.set(detail)
-        self.cal_sweep_progress_var.set(detail)
-        self.update_activity("calibration", detail=detail)
-        if name:
-            if source is not None and name in self.cal_rows:
-                self.cal_rows[name]["probe"] = (f"In {source + 1}" +
-                    (f" → Out {output + 1}" if output is not None else "") + f" ({phase_text})")
-                self.show_calibration_row(name)
-            plot = self.cal_plot_items.get(name)
-            label = None if plot is None else plot.get("progress_label")
-            if label is not None:
-                label.configure(text=detail + ". Raw output readings are in Output matrix.", foreground=TEXT)
-        self.cal_view.update(reading=output, lit={source} if source is not None else set(), note=detail)
-        self.draw_calibration_diagram()
-
-    def pm_new_failure(self, name, message):
-        """Keep an unsuccessful search visible when the next MZI starts."""
-        if not hasattr(self, "cal_pm_failures"):
-            self.cal_pm_failures = {}
-        self.cal_pm_failures[name] = message
-        if name in self.cal_rows:
-            row = self.cal_rows[name]
-            row["status"] = "failed"
-            row["checks"] = [entry for entry in row["checks"] if entry[0] != "failure"] + [
-                ("failure", message, None)]
-            self.show_calibration_row(name)
-        detail = f"{name}: calibration failed: {message}"
-        self.cal_status_var.set(detail)
-        self.cal_sweep_progress_var.set(detail)
-        self.update_activity("calibration", detail=detail)
-        self.cal_view["note"] = detail
-        plot = self.cal_plot_items.get(name)
-        label = None if plot is None else plot.get("progress_label")
-        if label is not None:
-            label.configure(text=detail, foreground=CAL_STATUS["failed"][0])
-        self.draw_calibration_diagram()
-
-    def pm_new_finished(self, run):
-        """Show final labels and distinguish provisional values from persisted calibration."""
-        for name, result in run.results.items():
-            row = self.cal_rows[name]
-            failed = name in getattr(self, "cal_pm_failures", {})
-            row.update(status="calibrated" if run.saved else "failed" if failed else "pending", cross=result.cross.voltage,
-                       bar=result.bar.voltage, extinction=result.extinction_db)
-            row["checks"] = [entry for entry in row["checks"] if entry[0] not in ("null", "routing", "storage")]
-            row["checks"].extend((("routing", "verified" if run.verified else "unverified", None),
-                                  ("storage", "saved" if run.saved else "not saved", None)))
-            self.show_calibration_row(name)
-            plot = self.cal_plot_items.get(name)
-            if plot is not None:
-                plot["result"] = result
-                plot["points"] = list(result.points)
-                plot["state_points"] = (run.minima.get(name, {}).get("states", {})
-                                        if hasattr(run, "minima") else {})
-                self.draw_calibration_sweep(name)
-
-    def start_pm_convergence(self, names, tolerance):
-        """Fresh live convergence figure for one run (a resume starts a new history)."""
-        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
-        from matplotlib.figure import Figure
-
-        if self.cal_convergence is not None:
-            self.cal_convergence["frame"].destroy()
-        self.cal_convergence_hint.place_forget()
-        frame = ttk.Frame(self.cal_convergence_page)
-        frame.pack(fill="both", expand=True)
-        figure = Figure(figsize=(10, 7))
-        canvas = FigureCanvasTkAgg(figure, master=frame)
-        toolbar = NavigationToolbar2Tk(canvas, frame)
-        toolbar.update()
-        canvas.get_tk_widget().configure(**PLOT_MIN_SIZE)
-        canvas.get_tk_widget().pack(fill="both", expand=True)
-        self.cal_convergence = {"frame": frame, "figure": figure, "canvas": canvas,
-                                "history": ConvergenceHistory(names, tolerance)}
-        draw_convergence(figure, self.cal_convergence["history"])
-        canvas.draw_idle()
-        self.cal_views.select(self.cal_convergence_page)
-
-    def pm_new_snapshot(self, snapshot):
-        view = self.cal_convergence
-        if view is None:
-            return
-        view["history"].record(snapshot)
-        draw_convergence(view["figure"], view["history"])
-        view["canvas"].draw_idle()
-
-    def save_pm_convergence(self, folder):
-        view = self.cal_convergence
-        if view is None:
-            return
-        try:
-            view["figure"].savefig(Path(folder) / "pm_convergence.png", dpi=150)
-        except OSError as error:
-            self.cal_status_var.set(f"Could not save pm_convergence.png: {error}")
-
-    def pm_new_round_started(self, number, total):
-        self.cal_status_var.set(f"Power Meter (New): round {number}/{total}...")
-        self.update_activity("calibration", detail=f"Power Meter (New): round {number}/{total}")
-
-    def pm_new_label_test(self, test, number):
-        """Show a permutation test: the 6 × 6 dBm matrix, ● where the current labels expect each input."""
-        self.cal_matrix.delete(*self.cal_matrix.get_children())
-        self.cal_matrix_title.set(f"Permutation test {number}")
-        size = self.network.size
-        for output in range(size):
-            cells = []
-            for source in range(size):
-                power = mw_to_dbm(test.powers[source][output])
-                cell = "—" if power is None else f"{power:.1f}"
-                cells.append(f"● {cell}" if test.expected[source] == output else cell)
-            readable = [(test.powers[source][output], source) for source in range(size)
-                        if test.powers[source][output] is not None]
-            strongest = max(readable)[1] if readable else None
-            self.cal_matrix.insert("", "end", values=[f"Out {output + 1}", *cells,
-                                                      "—" if strongest is None else f"In {strongest + 1}"],
-                                   tags=() if strongest is None else (f"input{strongest + 1}",))
-        wrong = [source for source in range(size) if test.clean(source) and test.brightest[source] != test.expected[source]]
-        unclear = [source for source in range(size) if not test.clean(source)]
-        note = (f"Permutation test {number}: {size - len(wrong) - len(unclear)}/{size} inputs where expected"
-                + (f"; elsewhere: {', '.join(f'In {source + 1}' for source in wrong)}" if wrong else "")
-                + (f"; unclear: {', '.join(f'In {source + 1}' for source in unclear)}" if unclear else ""))
-        self.cal_view.update(states=dict(test.states), probe=None, reading=None, lit=set(range(size)),
-                             dominant={test.brightest[source]: source for source in range(size)
-                                       if test.brightest[source] is not None}, note=note)
-        self.cal_status_var.set(note)
-        if self.cal_views.select() != str(self.cal_convergence_page):
-            self.cal_views.select(self.cal_matrix_page)
-        self.draw_calibration_diagram()
-
-    def pm_new_labels(self, result, round_number):
-        if not result.resolved:
-            self.cal_status_var.set(f"Round {round_number}: cross/bar labels remain unresolved; voltages not saved")
-            return
-        for name in result.swapped:
-            row = self.cal_rows[name]
-            row["cross"], row["bar"] = row["bar"], row["cross"]
-            row["checks"] = [entry for entry in row["checks"] if entry[0] != "labels"] + [("labels", "swapped", None)]
-            self.show_calibration_row(name)
-        for name in result.suspects:
-            row = self.cal_rows[name]
-            row["status"] = "partial"
-            row["checks"] = [entry for entry in row["checks"] if entry[0] != "labels"] + [("labels", "part-way?", None)]
-            self.show_calibration_row(name)
-        text = (f"Round {round_number} labels: {len(result.tests)} test(s), "
-                + (f"swapped {', '.join(result.swapped)}" if result.swapped else "no swaps")
-                + ("" if result.consistent else f", {result.mismatches} reading(s) fit no assignment")
-                + (f", unclear inputs point at {', '.join(result.suspects)}" if result.suspects else ""))
-        self.cal_view["note"] = text
-        self.cal_status_var.set(text)
-        self.draw_calibration_diagram()
-
     def finish_calibration(self, setup, error, stopped, folder, save_error, complete=False):
         self.claim_detection(setup, False)
         self.finish_mzi_job(error, stopped, folder, save_error, leaves_zero=True, power_down=complete)
@@ -1797,14 +1296,12 @@ class CalibrationMixin:
 
     def set_calibration_controls(self, running):
         state = "disabled" if running else "normal"
-        for button in (self.cal_single_button, self.cal_all_button, self.cal_resume_button, self.cal_alignment_button,
+        for button in (self.cal_single_button, self.cal_all_button, self.cal_alignment_button,
                        self.cal_routed_button, self.cal_power_route_button, self.cal_reextract_button,
                        self.cal_compare_button):
             button.configure(state=state)
-        if not running and self.pm_new_method():
-            self.cal_single_button.configure(state="disabled")
         self.cal_stop_button.configure(state="normal" if running else "disabled")
-        for tab in (self.route_tab, self.hardware_tab, self.crosstalk_tab, self.dataset_tab):
+        for tab in (self.route_tab, self.hardware_tab, self.heater_dynamics_tab, self.dataset_tab):
             self.set_tab_state(tab, state)
         self.set_osa_reading(running)
 
@@ -2050,18 +1547,12 @@ class CalibrationMixin:
         self.cal_sweep_progress.configure(value=0)
         self.cal_sweep_progress_var.set(f"{probe.name} sweep points completed: 0/{self.cal_sweep_total}")
         row = self.cal_rows[probe.name]
-        adaptive = self.cal_unit == "fraction"
-        if adaptive:
-            getattr(self, "cal_pm_failures", {}).pop(probe.name, None)
-            row["checks"] = [entry for entry in row["checks"] if entry[0] != "failure"]
-            self.cal_sweep_progress_var.set(f"{probe.name}: measuring routing configurations; loss not ready")
         row.update(status="active", probe=probe.describe())
         self.cal_job_verdicts.pop(probe.name, None)
         self.show_calibration_row(probe.name)
         self.cal_view.update(probe=probe, reading=probe.output, states=probe.states(probe.bright_crossed),
                              lit=None if self.cal_reference_lines else {probe.input})
-        self.cal_view["note"] = (f"{probe.name}: optimizing the shared routing table; no complete objective yet."
-                                 if adaptive else f"{probe.name}: {probe.describe()}.")
+        self.cal_view["note"] = f"{probe.name}: {probe.describe()}."
         self.cal_status_var.set(self.cal_view["note"])
         self.add_calibration_plot(probe)
         self.cal_views.select(self.cal_sweep_page)
@@ -2077,14 +1568,13 @@ class CalibrationMixin:
 
     def calibration_point(self, name, index, total, point):
         plot = self.cal_plot_items.get(name)
-        adaptive = self.cal_unit == "fraction"
         rescan = plot is not None and index <= len(plot["points"])
-        verb = "Minimizing leakage for" if adaptive else "Rescanning" if rescan else "Calibrating"
+        verb = "Rescanning" if rescan else "Calibrating"
         progress = total if rescan else index
         self.update_activity("calibration", self.cal_mzi_finished * self.cal_sweep_total + progress,
                              detail=f"{verb} {name}: point {index}/{total} at {point.voltage:.2f} V")
         self.cal_sweep_progress.configure(maximum=total, value=progress)
-        phase = "adaptive evaluation" if adaptive else "rescan" if rescan else "sweep"
+        phase = "rescan" if rescan else "sweep"
         self.cal_sweep_progress_var.set(f"{name} {phase} point {index}/{total}")
         unit = "dBm" if self.cal_unit == "mW" and not self.cal_arduino_log else self.cal_unit
         power_text = ("outside Arduino measuring window" if point.power is None and
@@ -2095,8 +1585,6 @@ class CalibrationMixin:
         self.cal_status_var.set(point_status)
         if plot is None:
             return
-        if adaptive and plot.get("progress_label") is not None:
-            plot["progress_label"].configure(text=point_status + ". Complete normalized objective.", foreground=TEXT)
         if rescan and plot["reconstructed_line"] is not None:
             if not plot["reconstructed_points"]:
                 plot["reconstructed_points"] = list(plot["points"])
@@ -2112,18 +1600,13 @@ class CalibrationMixin:
         self.update_activity("calibration", self.cal_mzi_finished * self.cal_sweep_total,
                              detail=f"Calibration: {self.cal_mzi_finished}/{self.cal_mzi_total} MZIs complete")
         self.cal_mzi_progress.configure(value=self.cal_mzi_finished)
-        self.cal_mzi_progress_var.set(f"{'Sweeps' if self.pm_new_method() else 'MZIs'} completed: "
-                                      f"{self.cal_mzi_finished}/{self.cal_mzi_total}")
+        self.cal_mzi_progress_var.set(f"MZIs completed: {self.cal_mzi_finished}/{self.cal_mzi_total}")
         name = result.name
         row = self.cal_rows[name]
-        adaptive = result.unit == "fraction"
-        row.update(status="pending" if adaptive and not saved else "calibrated" if saved else
+        row.update(status="calibrated" if saved else
                    "saved" if row["cross"] is not None else "pending", extinction=result.extinction_db)
-        if adaptive or saved:
+        if saved:
             row.update(cross=result.cross.voltage, bar=result.bar.voltage)
-        if adaptive:
-            row["checks"] = [entry for entry in row["checks"] if entry[0] != "null"] + [
-                ("null", "shared table provisional; not saved" if not saved else "verified", None)]
         self.show_calibration_row(name)
         self.cal_view["note"] = (f"{name}: cross {result.cross.voltage:.2f} V, bar {result.bar.voltage:.2f} V, "
                                  + ("extinction > 60 dB" if math.isinf(result.extinction_db)
@@ -2131,12 +1614,6 @@ class CalibrationMixin:
                                  + ("" if saved else " (not saved)"))
         plot = self.cal_plot_items.get(name)
         if plot is not None:
-            if adaptive:
-                label = plot.get("progress_label")
-                if label is not None:
-                    label.configure(text=self.cal_view["note"], foreground=TEXT)
-            if adaptive:
-                plot["points"] = list(result.points)
             if plot["reconstructed_line"] is not None:
                 plot["reconstructed_points"] = list(result.points)
             plot["result"] = result
@@ -2201,8 +1678,7 @@ class CalibrationMixin:
                 for found, color, text in ((result.cross, ACCENT, "Cross"), (result.bar, "#e0a100", "Bar")):
                     plot["markers"].append(axis.axvline(
                         self.calibration_x(name, [found.voltage])[0][0], color=color, linestyle="--",
-                        linewidth=1.2, label=f"{text} {found.voltage:.2f} V" +
-                        (" (shared table)" if result.unit == "fraction" else "")))
+                        linewidth=1.2, label=f"{text} {found.voltage:.2f} V"))
             plot["axes"][-1].legend(loc="best", fontsize=8)
         plot["axes"][-1].set_xlabel(label)
         for axis in plot["axes"]:
@@ -2225,13 +1701,6 @@ class CalibrationMixin:
         tab = ttk.Frame(self.cal_plots)
         self.cal_plots.add(tab, text=probe.name)
         self.cal_plots.select(tab)
-        progress_label = None
-        if self.cal_unit == "fraction":
-            progress_label = ttk.Label(
-                tab, text="Optimizing the shared routing table. Raw readings appear in Output matrix; "
-                          "curves show measured wrong-output loss across routing configurations.",
-                wraplength=800, foreground=TEXT)
-            progress_label.pack(fill="x", padx=8, pady=(6, 2))
         figure = Figure(figsize=(7, 4.6))
         unit = "dBm" if self.cal_unit == "mW" and not self.cal_arduino_log else self.cal_unit
         if self.cal_reference_lines:
@@ -2243,16 +1712,9 @@ class CalibrationMixin:
             axes = (lines_axis,)
         state = "cross" if probe.bright_crossed else "bar"
         power_line, = lines_axis.plot([], [], marker=".", linewidth=1.4, color=WDM_COLORS[probe.input],
-                                      label=("Measured routing loss" if
-                                             self.cal_unit == "fraction" else
-                                             "Initial HP range" if self.cal_hp_bnc_overlay else
+                                      label=("Initial HP range" if self.cal_hp_bnc_overlay else
                                              f"In {probe.input + 1} (arrives if {state})"))
         state_lines = {}
-        if self.cal_unit == "fraction":
-            for logical, color in (("bar", "#e0a100"), ("cross", ACCENT)):
-                state_lines[logical], = lines_axis.plot(
-                    [], [], marker=".", linewidth=1.4, color=color, linestyle=":",
-                    label=f"{logical.capitalize()} routing loss")
         floor_line = gpib_line = None
         if self.cal_hp_bnc_context is not None:
             floor_line, = lines_axis.plot([], [], marker="v", linestyle="None", color="#d97706",
@@ -2277,9 +1739,8 @@ class CalibrationMixin:
         if self.cal_arduino_log:
             # Symmetric log keeps zero and any offset-corrected negative readings visible.
             lines_axis.set_yscale("symlog", base=10, linthresh=self.cal_arduino_linthresh)
-        lines_axis.set(ylabel="Wrong-output loss [fraction]" if self.cal_unit == "fraction" else f"Power [{unit}]",
-                       title=(f"{probe.name}: shared routing-table refinement" if self.cal_unit == "fraction" else
-                              f"{probe.name}: output {probe.output + 1} (fiber {fiber_number(probe.output + 1)})"))
+        lines_axis.set(ylabel=f"Power [{unit}]",
+                       title=f"{probe.name}: output {probe.output + 1} (fiber {fiber_number(probe.output + 1)})")
         lines_axis.legend(loc="best", fontsize=8)
         lines_axis.grid(True)
         figure.tight_layout()
@@ -2289,7 +1750,7 @@ class CalibrationMixin:
         canvas.get_tk_widget().configure(**PLOT_MIN_SIZE)
         canvas.get_tk_widget().pack(fill="both", expand=True)
         self.cal_plot_items[probe.name] = {"tab": tab, "canvas": canvas, "axes": axes, "power_line": power_line,
-                                           "progress_label": progress_label,
+                                           "progress_label": None,
                                            "state_lines": state_lines, "state_points": {},
                                            "floor_line": floor_line,
                                            "gpib_line": gpib_line,
@@ -2309,7 +1770,7 @@ class CalibrationMixin:
         view = self.cal_view
         states = view["states"]
         probe = view["probe"]
-        if (probe is None and not self.pm_new_method() and not self.mzi_calibration_running and self.cal_plan is not None
+        if (probe is None and not self.mzi_calibration_running and self.cal_plan is not None
                 and not getattr(self, "cal_power_route_preview", False)):
             # Preview the selected MZI's probe.
             probe = self.cal_plan.probe_for(self.cal_switch_var.get())

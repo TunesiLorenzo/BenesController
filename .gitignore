@@ -1,5 +1,4 @@
 # Scan output and packaged builds
-/Results/
 /dist/
 /build/
 /Datasets/
@@ -25,7 +24,6 @@ Thumbs.db
 /benes_dataset_config.json
 /benes_bnc_reference_config.json
 *.log
-
 
 #folders
 Results/

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from benes.gui.app import BenesApp
 from benes.gui.calibration import CalibrationMixin
-from benes.gui.crosstalk import CrosstalkMixin
+from benes.gui.hardware import HardwareMixin
 from benes.gui.dataset import estimated_time_left
 from benes.core.network import BenesNetwork
 from benes.hardware.power_meter import PowerReading
@@ -39,21 +39,21 @@ class ActivityProgressTests(unittest.TestCase):
                  "wavelength_nm": 1550.0, "range": "Auto"}
         changed = {**saved, "range": "-30"}
         app = SimpleNamespace(hp_meter_session=meter, hp_meter_session_options=saved,
-                              configure_hp_meter=CrosstalkMixin.configure_hp_meter)
-        borrowed, release = CrosstalkMixin.acquire_hp_meter(app, changed)
+                              configure_hp_meter=HardwareMixin.configure_hp_meter)
+        borrowed, release = HardwareMixin.acquire_hp_meter(app, changed)
         self.assertIs(borrowed, meter)
         release()
         self.assertEqual(calls, [("configure", (1, 1550.0, -30)),
                                  ("configure", (1, 1550.0, None))])
-        borrowed, release = CrosstalkMixin.acquire_hp_meter(app, saved, configure=False)
+        borrowed, release = HardwareMixin.acquire_hp_meter(app, saved, configure=False)
         self.assertIs(borrowed, meter)
         self.assertEqual(len(calls), 2)
         release()
         self.assertEqual(calls[-1], ("configure", (1, 1550.0, None)))
         with self.assertRaisesRegex(ValueError, "Disconnect the HP 8152A"):
-            CrosstalkMixin.acquire_hp_meter(app, {**saved, "resource": "GPIB0::24::INSTR"})
+            HardwareMixin.acquire_hp_meter(app, {**saved, "resource": "GPIB0::24::INSTR"})
         with self.assertRaisesRegex(ValueError, "Disconnect and reconnect"):
-            CrosstalkMixin.acquire_hp_meter(app, changed, configure=False)
+            HardwareMixin.acquire_hp_meter(app, changed, configure=False)
 
     def test_arduino_log_plot_keeps_linear_sample_values(self):
         arduino = SimpleNamespace(cal_unit="mW", cal_arduino_log=True)

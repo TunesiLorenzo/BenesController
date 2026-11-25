@@ -215,7 +215,7 @@ class RoutingMixin:
     # Jobs that own the HP meter or the Arduino stream; the header reading pauses while they run.
     ROUTE_METER_BLOCKERS = {"calibration", "crosstalk", "dataset", "mapping_scan", "power_read", "route_optimize",
                             "in_place_calibration", "wdm", "osa_read", "laser_detection", "toggle_transient",
-                            "hp_range_test", "hp_meter_test"}
+                            "heater_impulse", "hp_range_test", "hp_meter_test"}
 
     def route_meter_pause_reason(self):
         """Why the header reading cannot sample now, or None when it can."""
@@ -313,18 +313,26 @@ class RoutingMixin:
 
         def acquire():
             try:
-                value = self.hp_meter_session.read_dbm_or_none()
+                meter = self.hp_meter_session
+                options = self.hp_meter_session_options
+                channel = 1 if options["channel"] == "A" else 2
+                value = meter.read_dbm_or_none()
+                range_dbm = meter.read_range_dbm(channel)
+                adc = (self.power_meter.read_current_power(
+                    ceiling_override=self.power_meter.full_scale + 1,
+                    range_tracking_mode=RANGE_TRACKING_OFF, ignore_jumps=True).raw_mean
+                       if self.power_meter.connected else None)
                 error = None
             except Exception as failure:
-                value, error = None, str(failure)
+                value, range_dbm, adc, error = None, None, None, str(failure)
             try:
-                self.after(0, self.finish_direct_hp_power, value, meter_name, error)
+                self.after(0, self.finish_direct_hp_power, value, meter_name, error, range_dbm, adc)
             except (RuntimeError, tk.TclError):
                 pass
 
         threading.Thread(target=acquire, daemon=True).start()
 
-    def finish_direct_hp_power(self, value, meter_name, error):
+    def finish_direct_hp_power(self, value, meter_name, error, range_dbm=None, adc=None):
         self._route_arduino_busy = False
         self._route_arduino_started = None
         if not self.route_arduino_available():
@@ -335,6 +343,13 @@ class RoutingMixin:
         source = "HP 8152A" if meter_name == METER_HP else "HP 8152A (Power Meter New)"
         power = "out of range" if value is None else f"{value:.2f} dBm"
         self.route_arduino_var.set(f"PM: {power} · {source}")
+
+        if adc is not None or range_dbm is not None:
+            adc_text = "" if adc is None else f" | A0 {adc:.2f} ADC"
+            range_text = "" if range_dbm is None else f" | HP range {range_dbm:+d} dBm"
+            self.route_arduino_var.set(f"PM: {power}{adc_text}{range_text} | {source}")
+        if range_dbm is not None and hasattr(self, "show_header_hp_range"):
+            self.show_header_hp_range(range_dbm)
 
     def finish_route_arduino(self, reading, range_dbm, error):
         self._route_arduino_busy = False
@@ -354,6 +369,9 @@ class RoutingMixin:
             self.route_arduino_var.set(
                 f"Arduino: {power} · A0 {reading.raw_mean:.2f} ADC · "
                 f"HP range {range_dbm:+d} dBm{cadence}{saturation}")
+
+            if hasattr(self, "show_header_hp_range"):
+                self.show_header_hp_range(range_dbm)
 
     @staticmethod
     def saved_bnc_reference_ports():
@@ -1204,6 +1222,10 @@ class RoutingMixin:
         self.draw()
 
     def draw(self):
+        # Routing changes move the light path; the heater toggle list follows it.
+        refresh_toggle = getattr(self, "refresh_toggle_switch_list", None)
+        if refresh_toggle is not None:
+            refresh_toggle()
         c = self.canvas
         for entry in self.switch_voltage_entries.values():
             entry.destroy()
