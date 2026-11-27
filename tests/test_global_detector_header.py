@@ -78,7 +78,7 @@ class GlobalDetectorHeaderTests(unittest.TestCase):
                               route_arduino_var=Value(""), show_header_hp_range=ranges.append)
         RoutingMixin.finish_direct_hp_power(app, -12.345, METER_HP, None, -40, 51.25)
         self.assertEqual(app.route_arduino_var.get(),
-                         "PM: -12.35 dBm | A0 51.25 ADC | HP range -40 dBm | HP 8152A")
+                         "PM: -12.35 dBm | DSO-X 51.25 V | HP range -40 dBm | HP 8152A")
         self.assertEqual(ranges, [-40])
 
     def make_poll_app(self, activities=(), busy=False, started=None):

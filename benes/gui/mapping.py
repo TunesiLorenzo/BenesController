@@ -292,7 +292,7 @@ class MappingMixin:
             value = tk.StringVar(value=saved[label])
             ttk.Entry(frame, textvariable=value, width=12).grid(row=row, column=1, sticky="w", padx=8, pady=3)
             fields[label] = value
-        note = f"Each point uses the Arduino burst ({self.power_meter.settings['duration']:g} s)."
+        note = f"Each point uses a DSO-X acquisition ({self.power_meter.settings['duration']:g} s)."
         safe, broken = self.controller.voltage_limits(name)
         if safe is not None:
             note += (f"\nCurrent-density limits for this heater: {safe:.2f} V safe ({SAFE_CURRENT_DENSITY:g} mA/µm²), "
@@ -357,7 +357,7 @@ class MappingMixin:
                 messagebox.showerror("Save mapping first", "Save this pin mapping before scanning its power response.", parent=window)
                 return
             if not self.controller.connected or not self.power_meter.connected:
-                messagebox.showerror("Hardware not connected", "Connect the physical voltage board and Arduino power meter before scanning.", parent=window)
+                messagebox.showerror("Hardware not connected", "Connect the physical voltage board and DSO-X before scanning.", parent=window)
                 return
             if self.bnc_reference is None or self.hp_meter_session is None or self.hp_meter_busy:
                 messagebox.showerror("dBm reference unavailable",
@@ -385,7 +385,7 @@ class MappingMixin:
 
             def on_point(index, total, point):
                 dbm = mw_to_dbm(point.power)
-                text = "below ADC floor" if dbm is None else f"{dbm:.2f} dBm"
+                text = "below detector floor" if dbm is None else f"{dbm:.2f} dBm"
                 self.after(0, lambda: progress.set(f"{index}/{total}: {point.voltage:.2f} V, {text}"))
                 self.after(0, lambda i=index: progress_bar.configure(value=i))
                 self.after(0, lambda i=index, t=total, v=point.voltage: self.update_activity(
@@ -404,9 +404,9 @@ class MappingMixin:
                                 range_tracking_mode=RANGE_TRACKING_OFF, ignore_jumps=True)
                             if before == hp.read_range_dbm(reference.channel):
                                 if reading.raw_mean >= self.power_meter.ceiling:
-                                    raise ValueError("Arduino BNC reading is above its configured ceiling")
+                                    raise ValueError("DSO-X BNC reading is above its configured ceiling")
                                 return SimpleNamespace(value=reference.mw(reading.raw_mean, before))
-                        raise RuntimeError("HP range changed during every Arduino sample")
+                        raise RuntimeError("HP range changed during every DSO-X acquisition")
 
                     optical_meter = SimpleNamespace(connected=True, read_current_power=read_mw)
                     points = scan_switch(self.controller, optical_meter, name, voltages,
@@ -439,7 +439,7 @@ class MappingMixin:
             result["minimum"] = min(points, key=lambda point: point.power)
             def label(point):
                 dbm = mw_to_dbm(point.power)
-                return "below ADC floor" if dbm is None else f"{dbm:.2f} dBm"
+                return "below detector floor" if dbm is None else f"{dbm:.2f} dBm"
 
             extrema.set(f"Maximum: {label(result['maximum'])} at {result['maximum'].voltage:.2f} V\n"
                         f"Minimum: {label(result['minimum'])} at {result['minimum'].voltage:.2f} V")

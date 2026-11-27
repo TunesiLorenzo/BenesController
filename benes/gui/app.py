@@ -12,9 +12,9 @@ from benes.hardware.laser_bank import LaserBank
 from benes.hardware.newport_laser import NewportLaserController, NewportPanel
 from benes.hardware.hp8152a import DEFAULT_RESOURCE
 from benes.hardware.osa_output_switch import OUTPUTS, OSAOutputSwitch
-from benes.hardware.power_meter import ArduinoPowerMeter, RANGE_TRACKING_LABELS
+from benes.hardware.dsox2022a import DSOX2022APowerMeter
+from benes.hardware.power_meter import ArduinoPowerMeter
 from benes.hardware.voltage_controller import BenesVoltageController
-from benes.measurements.arduino_hp_range import DEFAULT_HIGH_ADC, DEFAULT_LOW_ADC
 from benes.measurements.wdm_comb import WDMPlan, line_powers
 from benes.gui.bench import BenchMixin
 from benes.gui.calibration import (DETECT_OSA, DETECT_POWER_METER, METER_ARDUINO_HP, METER_HP,
@@ -49,7 +49,8 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
         self._approved_over_safe = set()
         self.controller.unsafe_voltage_authorizer = self.confirm_unsafe_voltage
         self.controller.current_density_authorizer = self.confirm_over_safe_current
-        self.power_meter = ArduinoPowerMeter()
+        self.power_meter = DSOX2022APowerMeter()
+        self.arduino_monitor = ArduinoPowerMeter(app_dir() / "benes_arduino_monitor_config.json")
         # Unlike the VISA instruments, an OSA uses a connection per read.  This
         # remembers the latest successful readiness check or acquisition.
         self.osa_connected = False
@@ -132,19 +133,23 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
         selected_osa_output = self.osa_output_switch.settings["selected_output"]
         self.osa_switch_output_var = tk.StringVar(value="1" if selected_osa_output is None else str(selected_osa_output))
         self.osa_switch_status_var = tk.StringVar(value="OSA output switch not connected")
-        self.arduino_port_var = tk.StringVar(value=self.power_meter.settings["port"])
-        self.arduino_baud_var = tk.StringVar(value=str(self.power_meter.settings["baud"]))
-        self.arduino_duration_var = tk.StringVar(value=str(self.power_meter.settings["duration"]))
-        self.arduino_scale_var = tk.StringVar(value=str(self.power_meter.settings["scale"]))
-        self.arduino_offset_var = tk.StringVar(value=str(self.power_meter.settings["offset"]))
-        self.arduino_unit_var = tk.StringVar(value=self.power_meter.settings["unit"])
-        self.arduino_stream_var = tk.StringVar(value=self.power_meter.settings["stream_format"])
-        self.arduino_ceiling_var = tk.StringVar(value=f"{self.power_meter.settings['ceiling']:g}")
-        self.arduino_jump_guard_var = tk.StringVar(value=f"{self.power_meter.settings['jump_guard_ms']:g}")
-        self.arduino_range_tracking_var = tk.StringVar(
-            value=RANGE_TRACKING_LABELS[self.power_meter.settings["range_tracking"]])
-        self.power_reading_var = tk.StringVar(value="No Arduino reading yet")
-        self.route_arduino_var = tk.StringVar(value="PM: — dBm (connect Arduino and HP)")
+        self.scope_resource_var = tk.StringVar(value=self.power_meter.settings["resource"])
+        self.scope_channel_var = tk.StringVar(value=str(self.power_meter.settings["channel"]))
+        self.scope_duration_var = tk.StringVar(value=str(self.power_meter.settings["duration"]))
+        self.scope_points_var = tk.StringVar(value=str(self.power_meter.settings["points"]))
+        self.scope_scale_var = tk.StringVar(value=str(self.power_meter.settings["scale"]))
+        self.scope_offset_var = tk.StringVar(value=str(self.power_meter.settings["offset"]))
+        self.scope_unit_var = tk.StringVar(value=self.power_meter.settings["unit"])
+        self.scope_ceiling_var = tk.StringVar(value=f"{self.power_meter.settings['ceiling']:g}")
+        self.arduino_monitor_port_var = tk.StringVar(value=self.arduino_monitor.settings["port"])
+        self.arduino_monitor_baud_var = tk.StringVar(value=str(self.arduino_monitor.settings["baud"]))
+        self.arduino_monitor_duration_var = tk.StringVar(value=str(self.arduino_monitor.settings["duration"]))
+        self.arduino_monitor_scale_var = tk.StringVar(value=str(self.arduino_monitor.settings["scale"]))
+        self.arduino_monitor_offset_var = tk.StringVar(value=str(self.arduino_monitor.settings["offset"]))
+        self.arduino_monitor_unit_var = tk.StringVar(value=self.arduino_monitor.settings["unit"])
+        self.arduino_monitor_status_var = tk.StringVar(value="Arduino comparison not connected")
+        self.power_reading_var = tk.StringVar(value="No DSO-X reading yet")
+        self.route_arduino_var = tk.StringVar(value="PM: — dBm (connect DSO-X and HP)")
         try:
             hp_settings = json.loads((app_dir() / "benes_hp8152a_config.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -160,8 +165,10 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
         # How MZI calibration and the crosstalk matrix read a probe (set in the MZI calibration tab).
         self.detection_method_var = tk.StringVar(value=DETECT_OSA)
         self.detection_meter_var = tk.StringVar(value=METER_HP)
-        self.hp_bnc_low_adc_var = tk.StringVar(value=f"{DEFAULT_LOW_ADC:g}")
-        self.hp_bnc_high_adc_var = tk.StringVar(value=f"{DEFAULT_HIGH_ADC:g}")
+        # A useful fixed-range window for the HP 8152A analog BNC as measured
+        # in volts by the scope.  The ratio remains >10 for range selection.
+        self.hp_bnc_low_adc_var = tk.StringVar(value="0.05")
+        self.hp_bnc_high_adc_var = tk.StringVar(value="0.8")
         self.detection_position_var = tk.StringVar(value=METER_VIA_JDSU)
         self.laser_slot_vars = {port: tk.StringVar(value=str(slot))
                                 for port, slot in self.laser_bank.settings["slots"].items()}
@@ -479,8 +486,17 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
             if session is not None:
                 session.disconnect()
 
+        def disconnect_arduino_monitor():
+            stop = getattr(self, "arduino_live_stop", None)
+            if stop is not None:
+                stop.set()
+            monitor = getattr(self, "arduino_monitor", None)
+            if monitor is not None:
+                monitor.disconnect()
+
         for label, disconnect in (("Voltage board", self.controller.disconnect),
-                                  ("Arduino meter", self.power_meter.disconnect),
+                                  ("DSO-X 2022A", self.power_meter.disconnect),
+                                  ("Arduino comparison", disconnect_arduino_monitor),
                                   ("HP 8152A", disconnect_hp),
                                   ("JDSU output switch", self.osa_output_switch.disconnect),
                                   ("Newport 9016", self.newport_controller.disconnect)):

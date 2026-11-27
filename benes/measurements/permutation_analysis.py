@@ -96,11 +96,14 @@ class PermutationAnalysis:
 
 
 def discover_scan_files(dataset_root: Path | str) -> list[Path]:
-    """Return every WDM context file below ``dataset_root`` in stable order."""
+    """Return every WDM and power-meter matrix file below ``dataset_root`` in stable order.
+
+    ``pm_matrix.json`` (``pm_permutation``) uses the same output/line layout as ``wdm_scan.json``.
+    """
     root = Path(dataset_root)
     if not root.is_dir():
         raise PermutationAnalysisError(f"Dataset folder does not exist: {root}")
-    return sorted(root.rglob("wdm_scan.json"))
+    return sorted([*root.rglob("wdm_scan.json"), *root.rglob("pm_matrix.json")])
 
 
 def _six_port_permutation(values: Iterable[object]) -> tuple[int, ...]:

@@ -95,8 +95,9 @@ class ArduinoHPRangeTests(unittest.TestCase):
         for point, relative_adc in zip(points, (0.2, 40, 950)):
             self.assertAlmostEqual(point.power, 10 ** -4 * relative_adc / 40)
         probe = SimpleNamespace(name="S2.1", input=0, output=0, bright_crossed=True)
-        result = extract_calibration(probe, points, [0, 1, 2], min_extinction_db=3)
-        self.assertEqual((result.cross.voltage, result.bar.voltage), (2, 0))
+        # A sweep rising all the way from 0 V has no real dark state: 0 V is only the flat start.
+        with self.assertRaisesRegex(ValueError, "dark state is not inside the sweep"):
+            extract_calibration(probe, points, [0, 1, 2], min_extinction_db=3)
 
     def test_a_clipped_plateau_steps_the_range_up_instead_of_staying_flat(self):
         # Bench run S5.3 at -40 dBm: the BNC sat at 86.4 counts, under the old 88 limit.

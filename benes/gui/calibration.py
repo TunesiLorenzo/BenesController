@@ -43,7 +43,7 @@ DETECT_POWER_METER = "Power meter · one laser at a time"
 PATHS_PRIMARY = "Primary"
 PATHS_ALTERNATIVE = "Alternative"
 METER_HP = "HP 8152A"
-METER_ARDUINO_HP = "Arduino + HP BNC"
+METER_ARDUINO_HP = "DSO-X + HP BNC"
 METER_VIA_JDSU = "JDSU common (any output)"
 
 
@@ -335,18 +335,16 @@ class CalibrationMixin:
                                                                          padx=(10, 0), pady=(6, 0))
         limits = ttk.Frame(meter)
         limits.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        ttk.Label(limits, text="HP BNC low mean ADC").pack(side="left")
+        ttk.Label(limits, text="HP BNC low mean [V]").pack(side="left")
         ttk.Entry(limits, textvariable=self.hp_bnc_low_adc_var, width=6).pack(side="left", padx=(6, 14))
-        ttk.Label(limits, text="high mean ADC").pack(side="left")
+        ttk.Label(limits, text="high mean [V]").pack(side="left")
         ttk.Entry(limits, textvariable=self.hp_bnc_high_adc_var, width=6).pack(side="left", padx=(6, 0))
         ttk.Label(meter, foreground="#9baec6", wraplength=320, text=(
             "Connect the Newport controller in its tab; the TECs must be on. Each probe lights its input "
-            "only, and the lasers return to their previous states afterwards. Arduino + HP BNC uses "
-            "Arduino A0 measures each voltage. If its ADC mean is outside the limits, the heater is held, "
-            "GPIB changes the fixed HP range, waits for settling, and Arduino measures that voltage "
-            f"again. Keep the high limit below {BNC_CLIP_ADC:g}, where the HP BNC output clips. "
-            "Individual ADC samples are integers; their mean can be decimal. HP settings are in "
-            "Thermal crosstalk; Arduino settings are in Hardware.")).grid(
+            "only, and the lasers return to their previous states afterwards. DSO-X + HP BNC measures "
+            "the analog output on the selected scope channel. If its mean voltage is outside the limits, "
+            "the heater is held while GPIB changes the fixed HP range, waits for settling, and the DSO-X "
+            "measures that voltage again. HP settings are in Thermal crosstalk; DSO-X settings are in Hardware.")).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
         def show_meter(*_):
             if self.detection_method_var.get() == DETECT_POWER_METER:
@@ -808,7 +806,9 @@ class CalibrationMixin:
         if meter_name == METER_HP:
             if self.hp_meter_busy:
                 raise RuntimeError("Stop the HP meter stream or test first")
-            options = self.hp_meter_options()
+            # Direct GPIB dBm needs autorange: a fixed range clips the dark points at its floor and turns
+            # the bright ones into overflow. A fixed range is only for the Arduino's BNC analog path.
+            options = {**self.hp_meter_options(), "range": "Auto"}
             context["hp_meter"] = options
             context["hp_power_readout"] = "dbm"
 
@@ -828,23 +828,23 @@ class CalibrationMixin:
                     "inputs": inputs, "outputs": outputs, "context": context}
         meter = self.power_meter
         if not meter.connected:
-            raise RuntimeError("Connect the Arduino meter in Hardware first")
+            raise RuntimeError("Connect the DSO-X 2022A in Hardware first")
         if self.read_power_button.instate(["disabled"]):
-            raise RuntimeError("Wait for the current Arduino reading to finish")
+            raise RuntimeError("Wait for the current DSO-X reading to finish")
         context["arduino_settings"] = dict(meter.settings)
 
         if meter_name == METER_ARDUINO_HP:
             if meter.settings["stream_format"] != "raw":
-                raise ValueError("Arduino + HP BNC requires the raw Arduino optical stream")
+                raise ValueError("DSO-X + HP BNC requires waveform acquisition")
             if self.bnc_reference is None:
-                raise ValueError("Set the BNC dBm reference in the Routing tab before Arduino + HP BNC calibration")
+                raise ValueError("Set the BNC dBm reference in the Routing tab before DSO-X + HP BNC calibration")
             if self.hp_meter_busy:
                 raise RuntimeError("Stop the HP meter stream or test first")
             low_adc = float(self.hp_bnc_low_adc_var.get())
             high_adc = float(self.hp_bnc_high_adc_var.get())
             if not (math.isfinite(low_adc) and math.isfinite(high_adc) and
                     0 < low_adc < high_adc < meter.full_scale and high_adc > 10 * low_adc):
-                raise ValueError("HP BNC ADC limits need 0 < low < high < full scale and high > 10 × low")
+                raise ValueError("HP BNC voltage limits need 0 < low < high and high > 10 × low")
             if high_adc >= BNC_CLIP_ADC:
                 raise ValueError(f"HP BNC high limit must be below {BNC_CLIP_ADC:g} ADC counts, "
                                  "where the HP analog output clips")
@@ -1229,6 +1229,7 @@ class CalibrationMixin:
                     run_calibration(self.controller, detector, self.network, plan.steps, voltages, settle_s, save,
                                     results=results, on_step=after(self.calibration_probe_started),
                                     on_point=after(self.calibration_point),
+                                    on_refine_point=after(self.calibration_refine_point),
                                     on_result=after(lambda result: self.calibration_switch_done(result, save)),
                                     stop_event=stop_event)
                 finally:
@@ -1595,6 +1596,19 @@ class CalibrationMixin:
             plot["points"].append(point)
         self.draw_calibration_sweep(name)
 
+    def calibration_refine_point(self, name, state, index, total, point):
+        """A fine re-scan reading around the coarse ``state``; drawn on its own, never into the coarse curve."""
+        unit = "dBm" if self.cal_unit == "mW" and not self.cal_arduino_log else self.cal_unit
+        self.cal_sweep_progress.configure(maximum=total, value=index)
+        self.cal_sweep_progress_var.set(f"{name} refining {state} {index}/{total}")
+        self.cal_status_var.set(f"{name}: refining {state} {index}/{total} at {point.voltage:.2f} V · "
+                                f"{self.plotted_power(point.power):.4g} {unit}")
+        plot = self.cal_plot_items.get(name)
+        if plot is None:
+            return
+        plot["refine_points"].append(point)
+        self.draw_calibration_sweep(name)
+
     def calibration_switch_done(self, result, saved):
         self.cal_mzi_finished += 1
         self.update_activity("calibration", self.cal_mzi_finished * self.cal_sweep_total,
@@ -1664,6 +1678,11 @@ class CalibrationMixin:
             plot["reference_line"].set_data(xs, [self.plotted_power(item.reference) for item in points])
             plot["contrast_line"].set_data(xs, [float("nan") if item.contrast_db is None else item.contrast_db
                                                 for item in points])
+        refine_points = sorted(plot.get("refine_points") or [], key=lambda item: item.voltage)
+        if plot.get("refine_line") is not None:
+            plot["refine_line"].set_data(
+                self.calibration_x(name, [item.voltage for item in refine_points])[0],
+                [self.plotted_power(item.power) for item in refine_points])
         if plot["reconstructed_line"] is not None and plot["reconstructed_points"]:
             reconstructed = plot["reconstructed_points"]
             plot["reconstructed_line"].set_data(
@@ -1721,6 +1740,9 @@ class CalibrationMixin:
                                           label="Below Arduino ADC floor (limit shown)")
             gpib_line, = lines_axis.plot([], [], marker="s", linestyle="None", color="#3b82f6",
                                          label="HP GPIB autorange")
+        # Fine re-scan readings around each state: markers only, never joined to the coarse sweep.
+        refine_line, = lines_axis.plot([], [], marker="+", markersize=7, linestyle="none", color="#2bb39a",
+                                       label="Fine re-scan")
         reconstructed_line = None
         if self.cal_hp_bnc_overlay:
             reconstructed_line, = lines_axis.plot([], [], marker=".", linewidth=1.4,
@@ -1756,7 +1778,8 @@ class CalibrationMixin:
                                            "gpib_line": gpib_line,
                                            "reconstructed_line": reconstructed_line, "reconstructed_points": [],
                                            "reference_line": reference_line, "contrast_line": contrast_line,
-                                           "points": [], "result": None, "markers": []}
+                                           "points": [], "result": None, "markers": [],
+                                           "refine_line": refine_line, "refine_points": []}
 
     def draw_calibration_diagram(self):
         """Draw the network with each lit input's path in its colour and each MZI's status."""

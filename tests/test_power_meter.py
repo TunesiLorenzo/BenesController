@@ -35,6 +35,27 @@ class ArduinoPowerMeterTests(unittest.TestCase):
         self.assertTrue(self.closed)
         self.assertEqual(ArduinoPowerMeter(self.path).settings["unit"], "uW")
 
+    def test_sampling_settings_can_change_without_reopening_serial_port(self):
+        meter = ArduinoPowerMeter(self.path, sampler_loader=lambda: self.sampler)
+        meter.configure("COM9", 2_000_000, 0.1, 1, 0, "ADC counts", "raw")
+        meter.connect()
+        serial = meter.serial
+        meter.configure_sampling("0.25", "0.0391", "-0.01", "V")
+        self.assertIs(meter.serial, serial)
+        self.assertEqual(meter.settings["duration"], 0.25)
+        self.assertEqual(meter.settings["scale"], 0.0391)
+        self.assertEqual(meter.settings["offset"], -0.01)
+        self.assertEqual(meter.settings["unit"], "V")
+        saved = ArduinoPowerMeter(self.path).settings
+        self.assertEqual((saved["duration"], saved["scale"], saved["offset"], saved["unit"]),
+                         (0.25, 0.0391, -0.01, "V"))
+
+    def test_sampling_duration_must_be_finite(self):
+        meter = ArduinoPowerMeter(self.path)
+        for duration in ("nan", "inf", "-inf"):
+            with self.assertRaisesRegex(ValueError, "positive and finite"):
+                meter.configure_sampling(duration, 1, 0, "ADC counts")
+
     def test_dual_stream_pairs_survive_split_frames_and_power_uses_a0(self):
         def frame(optical, electrical, sequence):
             return [0xA5, 0x5A, optical, electrical, sequence,

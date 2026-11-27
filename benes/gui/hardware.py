@@ -1,6 +1,7 @@
 """Hardware tab: voltage board, optical meters, JDSU switch and voltage prompts."""
 
 from collections import deque
+import csv
 import math
 import json
 import socket
@@ -8,19 +9,20 @@ from queue import Empty, Full, Queue
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from benes.core.heater_setup import BREAK_CURRENT_DENSITY, SAFE_CURRENT_DENSITY
 from benes.gui.theme import ACCENT, BG
 from benes.hardware import osa
 from benes.hardware.hp8152a import HP8152A, RANGES_DBM, validate_stream_rate
 from benes.hardware.osa_output_switch import JDSU_CHANNELS, OUTPUTS, fiber_number
-from benes.hardware.power_meter import RANGE_TRACKING_LABELS, RANGE_TRACKING_OFF
+from benes.hardware.power_meter import RANGE_TRACKING_OFF
 from benes.paths import app_dir
 
 
 # (key, label) of every instrument tried by "Connect all", in connection order.
-DEVICES = (("board", "Voltage board"), ("arduino", "Arduino meter"), ("hp", "HP 8152A"),
+DEVICES = (("board", "Voltage board"), ("arduino", "DSO-X 2022A"),
+           ("arduino_monitor", "Arduino comparison"), ("hp", "HP 8152A"),
            ("jdsu", "JDSU output switch"), ("newport", "Newport 9016"), ("osa", "OSA"))
 DEVICE_OK_COLOR = "#53dfbb"
 DEVICE_FAIL_COLOR = "#ff6b6b"
@@ -50,12 +52,14 @@ class HardwareMixin:
         voltage_page = ttk.Frame(hardware_tabs)
         osa_page = ttk.Frame(hardware_tabs)
         meter_page = ttk.Frame(hardware_tabs)
+        arduino_page = ttk.Frame(hardware_tabs)
         hp_page = ttk.Frame(hardware_tabs)
         self.newport_tab = ttk.Frame(hardware_tabs)
         scan_page = ttk.Frame(hardware_tabs)
         hardware_tabs.add(voltage_page, text="Voltage board")
         hardware_tabs.add(osa_page, text="OSA & output switch")
-        hardware_tabs.add(meter_page, text="Arduino meter")
+        hardware_tabs.add(meter_page, text="DSO-X 2022A")
+        hardware_tabs.add(arduino_page, text="Arduino comparison")
         hardware_tabs.add(hp_page, text="HP 8152A meter")
         hardware_tabs.add(self.newport_tab, text="Newport lasers")
         hardware_tabs.add(scan_page, text="Voltage scan")
@@ -140,44 +144,91 @@ class HardwareMixin:
         ttk.Label(osa_router, textvariable=self.osa_switch_status_var, wraplength=650).grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
-        arduino = ttk.LabelFrame(meter_page, text="Arduino power meter", padding=(18, 12))
-        arduino.pack(fill="x")
-        ttk.Label(arduino, text="Port").grid(row=0, column=0, sticky="w")
-        ttk.Entry(arduino, textvariable=self.arduino_port_var, width=10).grid(row=0, column=1, sticky="w", padx=(4, 12))
-        ttk.Label(arduino, text="Baud").grid(row=0, column=2, sticky="w")
-        ttk.Entry(arduino, textvariable=self.arduino_baud_var, width=9).grid(row=0, column=3, sticky="w", padx=(4, 12))
-        ttk.Label(arduino, text="Average [s]").grid(row=0, column=4, sticky="w")
-        ttk.Entry(arduino, textvariable=self.arduino_duration_var, width=7).grid(row=0, column=5, sticky="w", padx=(4, 12))
-        ttk.Button(arduino, text="Connect", command=self.connect_power_meter).grid(row=0, column=6, sticky="w")
-        ttk.Button(arduino, text="Disconnect", command=self.disconnect_power_meter).grid(row=0, column=7, sticky="w", padx=6)
-        ttk.Label(arduino, text="Power = ADC ×").grid(row=1, column=0, sticky="w", pady=(10, 0))
-        ttk.Entry(arduino, textvariable=self.arduino_scale_var, width=8).grid(row=1, column=1, sticky="w", padx=(4, 4), pady=(10, 0))
-        ttk.Label(arduino, text="+").grid(row=1, column=2, sticky="w", pady=(10, 0))
-        ttk.Entry(arduino, textvariable=self.arduino_offset_var, width=8).grid(row=1, column=3, sticky="w", padx=(4, 12), pady=(10, 0))
-        ttk.Label(arduino, text="Unit").grid(row=1, column=4, sticky="w", pady=(10, 0))
-        ttk.Entry(arduino, textvariable=self.arduino_unit_var, width=14).grid(row=1, column=5, sticky="w", padx=(4, 12), pady=(10, 0))
-        self.read_power_button = ttk.Button(arduino)
-        ttk.Label(arduino, text="Stream").grid(row=2, column=0, sticky="w", pady=(10, 0))
-        ttk.Combobox(arduino, textvariable=self.arduino_stream_var, values=("raw", "legacy", "dual"),
-                     state="readonly", width=10).grid(row=2, column=1, sticky="w", pady=(10, 0))
-        ttk.Label(arduino, text="Ceiling [ADC]").grid(row=2, column=2, sticky="w", pady=(10, 0))
-        ttk.Entry(arduino, textvariable=self.arduino_ceiling_var, width=9).grid(
+        scope = ttk.LabelFrame(meter_page, text="Agilent DSO-X 2022A detector input", padding=(18, 12))
+        scope.pack(fill="x")
+        ttk.Label(scope, text="VISA resource").grid(row=0, column=0, sticky="w")
+        ttk.Entry(scope, textvariable=self.scope_resource_var, width=46).grid(
+            row=0, column=1, columnspan=3, sticky="ew", padx=(4, 12))
+        ttk.Label(scope, text="Channel").grid(row=0, column=4, sticky="w")
+        ttk.Combobox(scope, textvariable=self.scope_channel_var, values=("1", "2"),
+                     state="readonly", width=4).grid(row=0, column=5, sticky="w", padx=(4, 12))
+        ttk.Button(scope, text="Connect", command=self.connect_power_meter).grid(row=0, column=6, sticky="w")
+        ttk.Button(scope, text="Disconnect", command=self.disconnect_power_meter).grid(
+            row=0, column=7, sticky="w", padx=6)
+        ttk.Label(scope, text="Acquisition span [s, ≤500]").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(scope, textvariable=self.scope_duration_var, width=9).grid(
+            row=1, column=1, sticky="w", padx=(4, 12), pady=(10, 0))
+        ttk.Label(scope, text="Points [≤1M]").grid(row=1, column=2, sticky="w", pady=(10, 0))
+        ttk.Entry(scope, textvariable=self.scope_points_var, width=9).grid(
+            row=1, column=3, sticky="w", padx=(4, 12), pady=(10, 0))
+        ttk.Label(scope, text="Ceiling [V]").grid(row=1, column=4, sticky="w", pady=(10, 0))
+        ttk.Entry(scope, textvariable=self.scope_ceiling_var, width=9).grid(
+            row=1, column=5, sticky="w", padx=(4, 12), pady=(10, 0))
+        ttk.Label(scope, text="Reading = mean volts ×").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(scope, textvariable=self.scope_scale_var, width=9).grid(
+            row=2, column=1, sticky="w", padx=(4, 4), pady=(10, 0))
+        ttk.Label(scope, text="+").grid(row=2, column=2, sticky="w", pady=(10, 0))
+        ttk.Entry(scope, textvariable=self.scope_offset_var, width=9).grid(
             row=2, column=3, sticky="w", padx=(4, 12), pady=(10, 0))
-        ttk.Label(arduino, text="Raw: optical A0 + jump flag; dual: older framed A0/A1; legacy: A0 only").grid(
-            row=2, column=4, columnspan=4, sticky="w", pady=(10, 0))
-        ttk.Label(arduino, text="Jump guard [ms]").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(arduino, textvariable=self.arduino_jump_guard_var, width=10).grid(
-            row=3, column=1, sticky="w", pady=(8, 0))
-        ttk.Label(arduino, text="Autorange correction").grid(row=3, column=2, sticky="w", pady=(8, 0))
-        ttk.Combobox(arduino, textvariable=self.arduino_range_tracking_var,
-                     values=tuple(RANGE_TRACKING_LABELS.values()), state="readonly", width=28).grid(
-            row=3, column=3, columnspan=2, sticky="w", padx=(4, 12), pady=(8, 0))
-        ttk.Label(arduino, text="HP 8152A BNC: use a fixed meter range if possible. With autorange, a confirmed 10 dB step is scaled to the starting range.",
-                  wraplength=520).grid(row=3, column=5, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Label(arduino, text="The Arduino jump flag is a hint; only a matching decade-sized change in stable samples is corrected.",
-                  wraplength=520).grid(row=4, column=0, columnspan=8, sticky="w", pady=(8, 0))
-        ttk.Label(arduino, text="The selected power-meter reading is shown in yellow at the top of every tab.",
-                  foreground="#9baec6").grid(row=5, column=0, columnspan=8, sticky="w", pady=(12, 0))
+        ttk.Label(scope, text="Unit").grid(row=2, column=4, sticky="w", pady=(10, 0))
+        ttk.Entry(scope, textvariable=self.scope_unit_var, width=14).grid(
+            row=2, column=5, sticky="w", padx=(4, 12), pady=(10, 0))
+        self.scope_live_button = ttk.Button(scope, text="Open live plotter…", command=self.open_scope_live_plotter)
+        self.scope_live_button.grid(row=2, column=6, columnspan=2, sticky="w", pady=(10, 0))
+        self.read_power_button = ttk.Button(scope)
+        ttk.Label(scope, text=("The program digitizes the selected channel, downloads a binary waveform, "
+                              "converts it using the scope preamble, and averages the samples. The live plotter "
+                              "can also capture the configured span once and save that waveform to CSV."),
+                  wraplength=760, foreground="#9baec6").grid(
+            row=3, column=0, columnspan=8, sticky="w", pady=(12, 0))
+        self.scope_live_window = None
+        self.scope_live_stop = None
+        self.scope_live_thread = None
+        self.scope_live_poll_id = None
+        self.scope_live_queue = Queue(maxsize=2)
+
+        arduino = ttk.LabelFrame(arduino_page, text="Arduino ADC comparison input", padding=(18, 12))
+        arduino.pack(fill="x")
+        ttk.Label(arduino, text="Serial port").grid(row=0, column=0, sticky="w")
+        ttk.Entry(arduino, textvariable=self.arduino_monitor_port_var, width=12).grid(
+            row=0, column=1, sticky="w", padx=(4, 12))
+        ttk.Label(arduino, text="Baud").grid(row=0, column=2, sticky="w")
+        ttk.Combobox(arduino, textvariable=self.arduino_monitor_baud_var,
+                     values=("1000000", "2000000"), width=10).grid(
+            row=0, column=3, sticky="w", padx=(4, 12))
+        ttk.Button(arduino, text="Connect", command=self.connect_arduino_monitor).grid(
+            row=0, column=4, sticky="w")
+        ttk.Button(arduino, text="Disconnect", command=self.disconnect_arduino_monitor).grid(
+            row=0, column=5, sticky="w", padx=6)
+        ttk.Label(arduino, text="Capture span [s, ≤10]").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(arduino, textvariable=self.arduino_monitor_duration_var, width=10).grid(
+            row=1, column=1, sticky="w", padx=(4, 12), pady=(10, 0))
+        ttk.Label(arduino, text="Display = raw ×").grid(row=1, column=2, sticky="w", pady=(10, 0))
+        ttk.Entry(arduino, textvariable=self.arduino_monitor_scale_var, width=10).grid(
+            row=1, column=3, sticky="w", padx=(4, 4), pady=(10, 0))
+        ttk.Label(arduino, text="+").grid(row=1, column=4, sticky="w", pady=(10, 0))
+        ttk.Entry(arduino, textvariable=self.arduino_monitor_offset_var, width=10).grid(
+            row=1, column=5, sticky="w", padx=(4, 12), pady=(10, 0))
+        ttk.Label(arduino, text="Unit").grid(row=1, column=6, sticky="w", pady=(10, 0))
+        ttk.Entry(arduino, textvariable=self.arduino_monitor_unit_var, width=12).grid(
+            row=1, column=7, sticky="w", padx=(4, 12), pady=(10, 0))
+        self.arduino_live_button = ttk.Button(
+            arduino, text="Open live plotter…", command=self.open_arduino_live_plotter)
+        self.arduino_live_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ttk.Label(arduino, textvariable=self.arduino_monitor_status_var).grid(
+            row=2, column=2, columnspan=6, sticky="w", padx=(12, 0), pady=(12, 0))
+        ttk.Label(
+            arduino,
+            text=("Raw is the 10-bit ADC code divided by 8 (0 to 127.875). To display volts, use "
+                  "scale = measured Vref × 8 / 1023 and offset = 0. The DSO-X and Arduino windows "
+                  "capture independently, so compare level and noise unless they share an external trigger."),
+            wraplength=820, foreground="#9baec6",
+        ).grid(row=3, column=0, columnspan=8, sticky="w", pady=(12, 0))
+        self.arduino_live_window = None
+        self.arduino_live_stop = None
+        self.arduino_live_thread = None
+        self.arduino_live_poll_id = None
+        self.arduino_live_queue = Queue(maxsize=2)
 
         self.build_hp_meter_page(hp_page)
         self.build_voltage_scan_page(scan_page)
@@ -762,7 +813,7 @@ class HardwareMixin:
         accepted = self._ask_on_main_thread(
             "Voltage outside 0–5 V",
             f"{name} is about to receive {voltage:g} V.\n\n"
-            "Disconnect the Arduino sampler from the voltage-board signal "
+            "Disconnect the DSO-X probe (the former Arduino sampler input) from the voltage-board signal "
             "and check the heater overcurrent limit before continuing.\n\n"
             "Apply this voltage?",
         )
@@ -816,7 +867,7 @@ class HardwareMixin:
         if not messagebox.askyesno(
             "Voltage sweep outside 0–5 V",
             f"This scan will apply voltages from {min(voltages):g} to {max(voltages):g} V.\n\n"
-            "Disconnect the Arduino sampler from the voltage-board signal "
+            "Disconnect the DSO-X probe (the former Arduino sampler input) from the voltage-board signal "
             "and check the heater overcurrent limit before continuing.\n\n"
             "Approve these scan voltages?",
             parent=parent or self,
@@ -843,30 +894,631 @@ class HardwareMixin:
     def connect_power_meter(self):
         try:
             if self.power_meter.connected:
-                raise RuntimeError("Disconnect the Arduino power meter before changing its connection settings")
+                raise RuntimeError("Disconnect the DSO-X before changing its connection settings")
             self.power_meter.configure(
-                self.arduino_port_var.get(), self.arduino_baud_var.get(), self.arduino_duration_var.get(),
-                self.arduino_scale_var.get(), self.arduino_offset_var.get(), self.arduino_unit_var.get(),
-                self.arduino_stream_var.get(), self.arduino_ceiling_var.get(),
-                self.arduino_jump_guard_var.get(),
-                next(mode for mode, label in RANGE_TRACKING_LABELS.items()
-                     if label == self.arduino_range_tracking_var.get()),
+                self.scope_resource_var.get(), self.scope_channel_var.get(), self.scope_duration_var.get(),
+                self.scope_points_var.get(), self.scope_scale_var.get(), self.scope_offset_var.get(),
+                self.scope_unit_var.get(), self.scope_ceiling_var.get(),
             )
             self.power_meter.connect()
             self.bnc_reference = None
             self._approved_unsafe_voltages.clear()
         except (OSError, RuntimeError, ValueError) as error:
-            messagebox.showerror("Arduino connection failed", str(error), parent=self)
+            messagebox.showerror("DSO-X connection failed", str(error), parent=self)
             return
-        self.power_reading_var.set(f"Arduino connected on {self.power_meter.settings['port']}")
+        self.power_reading_var.set(f"DSO-X connected on channel {self.power_meter.settings['channel']}")
         self.refresh_global_detector_status()
 
     def disconnect_power_meter(self):
+        if self.scope_live_window is not None:
+            self.close_scope_live_plotter()
         self.power_meter.disconnect()
         self.bnc_reference = None
         self._approved_unsafe_voltages.clear()
-        self.power_reading_var.set("Arduino disconnected")
+        self.power_reading_var.set("DSO-X disconnected")
         self.refresh_global_detector_status()
+
+    def configure_arduino_monitor_sampling(self):
+        duration = float(self.arduino_monitor_duration_var.get())
+        if not math.isfinite(duration) or not 0 < duration <= 10:
+            raise ValueError("Arduino capture span must be greater than 0 and at most 10 seconds")
+        self.arduino_monitor.configure_sampling(
+            duration, self.arduino_monitor_scale_var.get(), self.arduino_monitor_offset_var.get(),
+            self.arduino_monitor_unit_var.get())
+
+    def connect_arduino_monitor(self):
+        try:
+            if self.arduino_monitor.connected:
+                raise RuntimeError("Disconnect the Arduino before changing its serial settings")
+            duration = float(self.arduino_monitor_duration_var.get())
+            if not math.isfinite(duration) or not 0 < duration <= 10:
+                raise ValueError("Arduino capture span must be greater than 0 and at most 10 seconds")
+            self.arduino_monitor.configure(
+                self.arduino_monitor_port_var.get(), self.arduino_monitor_baud_var.get(), duration,
+                self.arduino_monitor_scale_var.get(), self.arduino_monitor_offset_var.get(),
+                self.arduino_monitor_unit_var.get(), "raw", 128, 0, RANGE_TRACKING_OFF)
+            self.arduino_monitor.connect()
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror("Arduino connection failed", str(error), parent=self)
+            return
+        self.arduino_monitor_status_var.set(
+            f"Connected: {self.arduino_monitor.settings['port']} at "
+            f"{self.arduino_monitor.settings['baud']} baud")
+
+    def disconnect_arduino_monitor(self):
+        if self.arduino_live_window is not None:
+            self.close_arduino_live_plotter()
+        self.arduino_monitor.disconnect()
+        self.arduino_monitor_status_var.set("Arduino comparison disconnected")
+
+    def open_scope_live_plotter(self):
+        """Open one live waveform window and begin acquiring immediately."""
+        if self.scope_live_window is not None:
+            try:
+                self.scope_live_window.deiconify()
+                self.scope_live_window.lift()
+                self.scope_live_window.focus_force()
+                return
+            except tk.TclError:
+                self.scope_live_window = None
+        if not self.power_meter.connected:
+            messagebox.showerror("DSO-X live plot", "Connect the DSO-X 2022A first.", parent=self)
+            return
+        if self.measurement_busy():
+            messagebox.showerror("DSO-X live plot", "Wait for the current measurement to finish.", parent=self)
+            return
+        try:
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+            from matplotlib.figure import Figure
+        except ImportError as error:
+            messagebox.showerror("DSO-X live plot", f"Matplotlib is required: {error}", parent=self)
+            return
+
+        window = tk.Toplevel(self)
+        window.title("DSO-X 2022A · live waveform")
+        window.geometry("900x600")
+        window.minsize(600, 400)
+        self.scope_live_window = window
+        controls = ttk.Frame(window, padding=(10, 8))
+        controls.pack(fill="x")
+        self.scope_live_status_var = tk.StringVar(value="Starting acquisition…")
+        ttk.Label(controls, textvariable=self.scope_live_status_var).pack(side="left", fill="x", expand=True)
+        self.scope_live_autoscale_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Autoscale Y", variable=self.scope_live_autoscale_var).pack(
+            side="left", padx=8)
+        self.scope_live_once_button = ttk.Button(controls, text="Capture once",
+                                                 command=self.capture_scope_waveform_once)
+        self.scope_live_once_button.pack(side="left", padx=(0, 6))
+        self.scope_live_save_button = ttk.Button(controls, text="Save CSV…",
+                                                 command=self.save_scope_live_waveform, state="disabled")
+        self.scope_live_save_button.pack(side="left", padx=(0, 6))
+        self.scope_live_start_button = ttk.Button(controls, text="Start", command=self.start_scope_live_plotter)
+        self.scope_live_start_button.pack(side="left", padx=(0, 6))
+        self.scope_live_stop_button = ttk.Button(controls, text="Stop", command=self.stop_scope_live_plotter)
+        self.scope_live_stop_button.pack(side="left")
+
+        figure = Figure(figsize=(8, 4.8), dpi=100)
+        self.scope_live_axes = figure.add_subplot(111)
+        self.scope_live_axes.set(xlabel="Time [s]", ylabel="Voltage [V]")
+        self.scope_live_axes.grid(True, alpha=0.3)
+        self.scope_live_line, = self.scope_live_axes.plot([], [], color=ACCENT, linewidth=1.2,
+                                                         label="Waveform")
+        self.scope_live_mean_line = self.scope_live_axes.axhline(0, color="#ffb86b", linewidth=1,
+                                                                linestyle="--", label="Mean")
+        self.scope_live_axes.legend(loc="upper right")
+        self.scope_live_canvas = FigureCanvasTkAgg(figure, master=window)
+        self.scope_live_canvas.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(self.scope_live_canvas, window).update()
+        self.scope_live_last_arrival = None
+        self.scope_live_last_waveform = None
+        self.scope_live_mode = None
+        window.protocol("WM_DELETE_WINDOW", self.close_scope_live_plotter)
+        self.start_scope_live_plotter()
+
+    def start_scope_live_plotter(self):
+        window = self.scope_live_window
+        if window is None or not self.power_meter.connected:
+            return
+        if self.scope_live_thread is not None and self.scope_live_thread.is_alive():
+            return
+        if self.measurement_busy():
+            messagebox.showerror("DSO-X live plot", "Wait for the current measurement to finish.", parent=window)
+            return
+        try:
+            self.power_meter.configure_acquisition(self.scope_duration_var.get(), self.scope_points_var.get())
+        except (OSError, ValueError) as error:
+            messagebox.showerror("DSO-X acquisition", str(error), parent=window)
+            return
+        self.scope_live_queue = Queue(maxsize=2)
+        self.scope_live_stop = threading.Event()
+        self.scope_live_mode = "live"
+        self.scope_live_start_button.configure(state="disabled")
+        self.scope_live_once_button.configure(state="disabled")
+        self.scope_live_stop_button.configure(state="normal")
+        self.scope_live_status_var.set("Acquiring waveform…")
+        self.begin_activity("scope_live", "DSO-X live waveform")
+        self.scope_live_thread = threading.Thread(
+            target=self._scope_live_worker, args=(self.scope_live_stop, self.scope_live_queue, False), daemon=True)
+        self.scope_live_thread.start()
+        if self.scope_live_poll_id is None:
+            self.scope_live_poll_id = self.after(50, self._poll_scope_live_plotter)
+
+    def capture_scope_waveform_once(self):
+        """Acquire the configured span once; no repeated trigger loop."""
+        if self.scope_live_window is None or not self.power_meter.connected:
+            return
+        if self.scope_live_thread is not None and self.scope_live_thread.is_alive():
+            messagebox.showinfo("DSO-X one-shot capture", "Stop the live acquisition first.",
+                                parent=self.scope_live_window)
+            return
+        if self.measurement_busy():
+            messagebox.showerror("DSO-X one-shot capture", "Wait for the current measurement to finish.",
+                                 parent=self.scope_live_window)
+            return
+        try:
+            self.power_meter.configure_acquisition(self.scope_duration_var.get(), self.scope_points_var.get())
+        except (OSError, ValueError) as error:
+            messagebox.showerror("DSO-X acquisition", str(error), parent=self.scope_live_window)
+            return
+        self.scope_live_queue = Queue(maxsize=2)
+        self.scope_live_stop = threading.Event()
+        self.scope_live_mode = "once"
+        self.scope_live_start_button.configure(state="disabled")
+        self.scope_live_once_button.configure(state="disabled")
+        self.scope_live_stop_button.configure(state="normal")
+        duration = self.power_meter.settings["duration"]
+        self.scope_live_status_var.set(f"Capturing one {duration:g} s waveform…")
+        self.begin_activity("scope_live", "DSO-X one-shot waveform")
+        self.scope_live_thread = threading.Thread(
+            target=self._scope_live_worker, args=(self.scope_live_stop, self.scope_live_queue, True), daemon=True)
+        self.scope_live_thread.start()
+        if self.scope_live_poll_id is None:
+            self.scope_live_poll_id = self.after(50, self._poll_scope_live_plotter)
+
+    def _scope_live_worker(self, stop, output, once=False):
+        error = None
+        try:
+            while not stop.is_set():
+                started = time.monotonic()
+                times, volts = self.power_meter.read_waveform()
+                finished = time.monotonic()
+                item = ("waveform", times, volts, finished - started, finished)
+                try:
+                    output.put_nowait(item)
+                except Full:
+                    try:
+                        output.get_nowait()
+                    except Empty:
+                        pass
+                    try:
+                        output.put_nowait(item)
+                    except Full:
+                        pass
+                if once:
+                    break
+                if stop.wait(0.01):
+                    break
+        except Exception as failure:
+            error = str(failure) or type(failure).__name__
+        try:
+            output.put_nowait(("done", error))
+        except Full:
+            try:
+                output.get_nowait()
+                output.put_nowait(("done", error))
+            except (Empty, Full):
+                pass
+
+    def stop_scope_live_plotter(self):
+        if self.scope_live_stop is not None:
+            self.scope_live_stop.set()
+            if self.scope_live_window is not None:
+                self.scope_live_stop_button.configure(state="disabled")
+                self.scope_live_status_var.set("Stopping after the current acquisition…")
+
+    def _poll_scope_live_plotter(self):
+        self.scope_live_poll_id = None
+        if self.scope_live_window is None:
+            return
+        finished = False
+        done_error = None
+        latest = None
+        while True:
+            try:
+                item = self.scope_live_queue.get_nowait()
+            except Empty:
+                break
+            if item[0] == "done":
+                finished = True
+                done_error = item[1]
+            else:
+                latest = item
+        if latest is not None:
+            _kind, times, volts, acquisition_s, arrived = latest
+            if times and volts:
+                mean = sum(volts) / len(volts)
+                self.scope_live_line.set_data(times, volts)
+                self.scope_live_mean_line.set_ydata([mean, mean])
+                self.scope_live_axes.set_xlim(min(times), max(times))
+                if self.scope_live_autoscale_var.get():
+                    low, high = min(volts), max(volts)
+                    margin = max((high - low) * 0.08, 1e-6)
+                    self.scope_live_axes.set_ylim(low - margin, high + margin)
+                refresh = (1 / (arrived - self.scope_live_last_arrival)
+                           if self.scope_live_last_arrival is not None and arrived > self.scope_live_last_arrival
+                           else None)
+                self.scope_live_last_arrival = arrived
+                self.scope_live_last_waveform = (list(times), list(volts))
+                self.scope_live_save_button.configure(state="normal")
+                rate = "" if refresh is None else f" · {refresh:.1f} waveforms/s"
+                channel = self.power_meter.settings["channel"]
+                self.scope_live_status_var.set(
+                    f"CH{channel} · mean {mean:.5g} V · min {min(volts):.5g} V · max {max(volts):.5g} V · "
+                    f"{len(volts)} points · {acquisition_s * 1000:.0f} ms/read{rate}")
+                self.scope_live_canvas.draw_idle()
+        if finished:
+            self._finish_scope_live_plotter(done_error)
+            return
+        self.scope_live_poll_id = self.after(50, self._poll_scope_live_plotter)
+
+    def _finish_scope_live_plotter(self, error=None):
+        self.scope_live_stop = None
+        self.scope_live_thread = None
+        mode, self.scope_live_mode = self.scope_live_mode, None
+        self.finish_activity("scope_live", "DSO-X live plot stopped")
+        if self.scope_live_window is None:
+            return
+        self.scope_live_start_button.configure(state="normal" if self.power_meter.connected else "disabled")
+        self.scope_live_once_button.configure(state="normal" if self.power_meter.connected else "disabled")
+        self.scope_live_stop_button.configure(state="disabled")
+        if error:
+            self.scope_live_status_var.set(f"Stopped: {error}")
+        elif mode == "once" and self.scope_live_last_waveform is not None:
+            self.scope_live_status_var.set(self.scope_live_status_var.get() + " · one-shot capture complete")
+        elif not self.scope_live_status_var.get().startswith("CH"):
+            self.scope_live_status_var.set("Stopped")
+
+    def save_scope_live_waveform(self):
+        """Save the latest displayed waveform without another acquisition."""
+        if self.scope_live_last_waveform is None or self.scope_live_window is None:
+            return
+        channel = self.power_meter.settings["channel"]
+        path = filedialog.asksaveasfilename(
+            parent=self.scope_live_window, title="Save DSO-X waveform",
+            defaultextension=".csv", filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+            initialfile=f"dsox_ch{channel}_waveform.csv")
+        if not path:
+            return
+        times, volts = self.scope_live_last_waveform
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("time_s", "voltage_v"))
+                writer.writerows(zip(times, volts))
+        except OSError as error:
+            messagebox.showerror("Save DSO-X waveform", str(error), parent=self.scope_live_window)
+            return
+        self.scope_live_status_var.set(
+            f"Saved {len(volts)} points from CH{channel} to {path}")
+
+    def close_scope_live_plotter(self):
+        window, self.scope_live_window = self.scope_live_window, None
+        if self.scope_live_stop is not None:
+            self.scope_live_stop.set()
+        if self.scope_live_poll_id is not None:
+            try:
+                self.after_cancel(self.scope_live_poll_id)
+            except tk.TclError:
+                pass
+            self.scope_live_poll_id = None
+        self.scope_live_stop = None
+        self.scope_live_thread = None
+        self.scope_live_mode = None
+        self.finish_activity("scope_live", "DSO-X live plot closed")
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+    def open_arduino_live_plotter(self):
+        """Open a plotter for the independent Arduino comparison input."""
+        if self.arduino_live_window is not None:
+            try:
+                self.arduino_live_window.deiconify()
+                self.arduino_live_window.lift()
+                self.arduino_live_window.focus_force()
+                return
+            except tk.TclError:
+                self.arduino_live_window = None
+        if not self.arduino_monitor.connected:
+            messagebox.showerror("Arduino live plot", "Connect the Arduino comparison input first.", parent=self)
+            return
+        if self.measurement_busy():
+            messagebox.showerror("Arduino live plot", "Wait for the current measurement to finish.", parent=self)
+            return
+        try:
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+            from matplotlib.figure import Figure
+        except ImportError as error:
+            messagebox.showerror("Arduino live plot", f"Matplotlib is required: {error}", parent=self)
+            return
+
+        window = tk.Toplevel(self)
+        window.title("Arduino ADC · live waveform")
+        window.geometry("900x600")
+        window.minsize(600, 400)
+        self.arduino_live_window = window
+        controls = ttk.Frame(window, padding=(10, 8))
+        controls.pack(fill="x")
+        self.arduino_live_status_var = tk.StringVar(value="Starting acquisition…")
+        ttk.Label(controls, textvariable=self.arduino_live_status_var).pack(side="left", fill="x", expand=True)
+        self.arduino_live_autoscale_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Autoscale Y", variable=self.arduino_live_autoscale_var).pack(
+            side="left", padx=8)
+        self.arduino_live_once_button = ttk.Button(
+            controls, text="Capture once", command=self.capture_arduino_waveform_once)
+        self.arduino_live_once_button.pack(side="left", padx=(0, 6))
+        self.arduino_live_save_button = ttk.Button(
+            controls, text="Save CSV…", command=self.save_arduino_live_waveform, state="disabled")
+        self.arduino_live_save_button.pack(side="left", padx=(0, 6))
+        self.arduino_live_start_button = ttk.Button(
+            controls, text="Start", command=self.start_arduino_live_plotter)
+        self.arduino_live_start_button.pack(side="left", padx=(0, 6))
+        self.arduino_live_stop_button = ttk.Button(
+            controls, text="Stop", command=self.stop_arduino_live_plotter)
+        self.arduino_live_stop_button.pack(side="left")
+
+        figure = Figure(figsize=(8, 4.8), dpi=100)
+        self.arduino_live_axes = figure.add_subplot(111)
+        unit = self.arduino_monitor.settings["unit"]
+        self.arduino_live_axes.set(xlabel="Time [s]", ylabel=f"Arduino reading [{unit}]")
+        self.arduino_live_axes.grid(True, alpha=0.3)
+        self.arduino_live_line, = self.arduino_live_axes.plot(
+            [], [], color=ACCENT, linewidth=1.0, label="ADC waveform")
+        self.arduino_live_mean_line = self.arduino_live_axes.axhline(
+            0, color="#ffb86b", linewidth=1, linestyle="--", label="Mean")
+        self.arduino_live_axes.legend(loc="upper right")
+        self.arduino_live_canvas = FigureCanvasTkAgg(figure, master=window)
+        self.arduino_live_canvas.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(self.arduino_live_canvas, window).update()
+        self.arduino_live_last_arrival = None
+        self.arduino_live_last_waveform = None
+        self.arduino_live_mode = None
+        window.protocol("WM_DELETE_WINDOW", self.close_arduino_live_plotter)
+        self.start_arduino_live_plotter()
+
+    def start_arduino_live_plotter(self):
+        if self.arduino_live_window is None or not self.arduino_monitor.connected:
+            return
+        if self.arduino_live_thread is not None and self.arduino_live_thread.is_alive():
+            return
+        if self.measurement_busy():
+            messagebox.showerror("Arduino live plot", "Wait for the current measurement to finish.",
+                                 parent=self.arduino_live_window)
+            return
+        try:
+            self.configure_arduino_monitor_sampling()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Arduino acquisition", str(error), parent=self.arduino_live_window)
+            return
+        self._launch_arduino_live_worker(False)
+
+    def capture_arduino_waveform_once(self):
+        if self.arduino_live_window is None or not self.arduino_monitor.connected:
+            return
+        if self.arduino_live_thread is not None and self.arduino_live_thread.is_alive():
+            messagebox.showinfo("Arduino one-shot capture", "Stop the live acquisition first.",
+                                parent=self.arduino_live_window)
+            return
+        if self.measurement_busy():
+            messagebox.showerror("Arduino one-shot capture", "Wait for the current measurement to finish.",
+                                 parent=self.arduino_live_window)
+            return
+        try:
+            self.configure_arduino_monitor_sampling()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Arduino acquisition", str(error), parent=self.arduino_live_window)
+            return
+        self._launch_arduino_live_worker(True)
+
+    def _launch_arduino_live_worker(self, once):
+        self.arduino_live_queue = Queue(maxsize=2)
+        self.arduino_live_stop = threading.Event()
+        self.arduino_live_mode = "once" if once else "live"
+        self.arduino_live_start_button.configure(state="disabled")
+        self.arduino_live_once_button.configure(state="disabled")
+        self.arduino_live_stop_button.configure(state="normal")
+        duration = self.arduino_monitor.settings["duration"]
+        self.arduino_live_status_var.set(
+            f"Capturing one {duration:g} s waveform…" if once else "Acquiring Arduino waveform…")
+        self.begin_activity("arduino_live", "Arduino one-shot waveform" if once else "Arduino live waveform")
+        self.arduino_live_thread = threading.Thread(
+            target=self._arduino_live_worker,
+            args=(self.arduino_live_stop, self.arduino_live_queue, once), daemon=True)
+        self.arduino_live_thread.start()
+        if self.arduino_live_poll_id is None:
+            self.arduino_live_poll_id = self.after(50, self._poll_arduino_live_plotter)
+
+    def _read_arduino_monitor_waveform(self, stop):
+        duration = self.arduino_monitor.settings["duration"]
+        frames = []
+        timing = {}
+        started = time.monotonic()
+        self.arduino_monitor.start_stream()
+        try:
+            while not stop.is_set():
+                remaining = duration - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                part, timing = self.arduino_monitor.read_timed_samples(
+                    min(0.1, remaining), reset_buffer=False)
+                frames.extend(part)
+        finally:
+            self.arduino_monitor.stop_stream()
+        if stop.is_set():
+            return None
+        if not frames:
+            raise RuntimeError("The Arduino returned no ADC samples; check its sketch and baud rate")
+        raw = [float(frame[0]) for frame in frames]
+        scale = self.arduino_monitor.settings["scale"]
+        offset = self.arduino_monitor.settings["offset"]
+        values = [sample * scale + offset for sample in raw]
+        elapsed = time.monotonic() - started
+        period = timing.get("sample_period_s")
+        if not period or period <= 0:
+            period = elapsed / len(raw)
+        times = [index * period for index in range(len(raw))]
+        return times, raw, values, period, elapsed
+
+    def _arduino_live_worker(self, stop, output, once=False):
+        error = None
+        try:
+            while not stop.is_set():
+                waveform = self._read_arduino_monitor_waveform(stop)
+                if waveform is None:
+                    break
+                item = ("waveform", *waveform, time.monotonic())
+                try:
+                    output.put_nowait(item)
+                except Full:
+                    try:
+                        output.get_nowait()
+                    except Empty:
+                        pass
+                    try:
+                        output.put_nowait(item)
+                    except Full:
+                        pass
+                if once or stop.wait(0.01):
+                    break
+        except Exception as failure:
+            error = str(failure) or type(failure).__name__
+        try:
+            output.put_nowait(("done", error))
+        except Full:
+            try:
+                output.get_nowait()
+                output.put_nowait(("done", error))
+            except (Empty, Full):
+                pass
+
+    def stop_arduino_live_plotter(self):
+        if self.arduino_live_stop is not None:
+            self.arduino_live_stop.set()
+            if self.arduino_live_window is not None:
+                self.arduino_live_stop_button.configure(state="disabled")
+                self.arduino_live_status_var.set("Stopping after the current serial chunk…")
+
+    def _poll_arduino_live_plotter(self):
+        self.arduino_live_poll_id = None
+        if self.arduino_live_window is None:
+            return
+        finished = False
+        done_error = None
+        latest = None
+        while True:
+            try:
+                item = self.arduino_live_queue.get_nowait()
+            except Empty:
+                break
+            if item[0] == "done":
+                finished = True
+                done_error = item[1]
+            else:
+                latest = item
+        if latest is not None:
+            _kind, times, raw, values, period, acquisition_s, arrived = latest
+            mean = sum(values) / len(values)
+            sigma = math.sqrt(sum((value - mean) ** 2 for value in values) / len(values))
+            stride = max(1, math.ceil(len(values) / 50_000))
+            plot_times, plot_values = times[::stride], values[::stride]
+            self.arduino_live_line.set_data(plot_times, plot_values)
+            self.arduino_live_mean_line.set_ydata([mean, mean])
+            self.arduino_live_axes.set_xlim(0, max(times[-1], period))
+            if self.arduino_live_autoscale_var.get():
+                low, high = min(values), max(values)
+                margin = max((high - low) * 0.08, max(abs(low), abs(high), 1) * 1e-6)
+                self.arduino_live_axes.set_ylim(low - margin, high + margin)
+            unit = self.arduino_monitor.settings["unit"]
+            self.arduino_live_axes.set_ylabel(f"Arduino reading [{unit}]")
+            refresh = (1 / (arrived - self.arduino_live_last_arrival)
+                       if self.arduino_live_last_arrival is not None
+                       and arrived > self.arduino_live_last_arrival else None)
+            self.arduino_live_last_arrival = arrived
+            self.arduino_live_last_waveform = (list(times), list(raw), list(values), unit)
+            self.arduino_live_save_button.configure(state="normal")
+            refresh_text = "" if refresh is None else f" · {refresh:.1f} waveforms/s"
+            rate = 1 / period if period > 0 else 0
+            self.arduino_live_status_var.set(
+                f"mean {mean:.6g} {unit} · σ {sigma:.4g} {unit} · "
+                f"min {min(values):.6g} {unit} · max {max(values):.6g} {unit} · "
+                f"{len(values)} samples · {rate:.0f} Sa/s · "
+                f"{acquisition_s:.3f} s/read{refresh_text}")
+            self.arduino_live_canvas.draw_idle()
+        if finished:
+            self._finish_arduino_live_plotter(done_error)
+            return
+        self.arduino_live_poll_id = self.after(50, self._poll_arduino_live_plotter)
+
+    def _finish_arduino_live_plotter(self, error=None):
+        self.arduino_live_stop = None
+        self.arduino_live_thread = None
+        mode, self.arduino_live_mode = self.arduino_live_mode, None
+        self.finish_activity("arduino_live", "Arduino live plot stopped")
+        if self.arduino_live_window is None:
+            return
+        state = "normal" if self.arduino_monitor.connected else "disabled"
+        self.arduino_live_start_button.configure(state=state)
+        self.arduino_live_once_button.configure(state=state)
+        self.arduino_live_stop_button.configure(state="disabled")
+        if error:
+            self.arduino_live_status_var.set(f"Stopped: {error}")
+        elif mode == "once" and self.arduino_live_last_waveform is not None:
+            self.arduino_live_status_var.set(self.arduino_live_status_var.get() + " · one-shot capture complete")
+        elif not self.arduino_live_status_var.get().startswith("mean"):
+            self.arduino_live_status_var.set("Stopped")
+
+    def save_arduino_live_waveform(self):
+        if self.arduino_live_last_waveform is None or self.arduino_live_window is None:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.arduino_live_window, title="Save Arduino waveform",
+            defaultextension=".csv", filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+            initialfile="arduino_adc_waveform.csv")
+        if not path:
+            return
+        times, raw, values, unit = self.arduino_live_last_waveform
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("time_s", "raw_adc_div8", "converted_value", "unit"))
+                writer.writerows((time_s, raw_value, value, unit)
+                                 for time_s, raw_value, value in zip(times, raw, values))
+        except OSError as error:
+            messagebox.showerror("Save Arduino waveform", str(error), parent=self.arduino_live_window)
+            return
+        self.arduino_live_status_var.set(f"Saved {len(values)} samples to {path}")
+
+    def close_arduino_live_plotter(self):
+        window, self.arduino_live_window = self.arduino_live_window, None
+        if self.arduino_live_stop is not None:
+            self.arduino_live_stop.set()
+        if self.arduino_live_poll_id is not None:
+            try:
+                self.after_cancel(self.arduino_live_poll_id)
+            except tk.TclError:
+                pass
+            self.arduino_live_poll_id = None
+        self.arduino_live_stop = None
+        self.arduino_live_thread = None
+        self.arduino_live_mode = None
+        self.finish_activity("arduino_live", "Arduino live plot closed")
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
 
     def osa_switch_channel_map(self):
         return {str(output): variable.get() for output, variable in self.osa_switch_channel_vars.items()}
@@ -912,20 +1564,40 @@ class HardwareMixin:
         if self.power_meter.connected:
             return None
         self.power_meter.configure(
-            self.arduino_port_var.get(), self.arduino_baud_var.get(), self.arduino_duration_var.get(),
-            self.arduino_scale_var.get(), self.arduino_offset_var.get(), self.arduino_unit_var.get(),
-            self.arduino_stream_var.get(), self.arduino_ceiling_var.get(),
-            self.arduino_jump_guard_var.get(),
-            next(mode for mode, label in RANGE_TRACKING_LABELS.items()
-                 if label == self.arduino_range_tracking_var.get()))
+            self.scope_resource_var.get(), self.scope_channel_var.get(), self.scope_duration_var.get(),
+            self.scope_points_var.get(), self.scope_scale_var.get(), self.scope_offset_var.get(),
+            self.scope_unit_var.get(), self.scope_ceiling_var.get())
 
         def connect():
             self.power_meter.connect()
-            return self.power_meter.settings["port"]
+            return self.power_meter.settings["resource"]
 
         def done():
             self.bnc_reference = None
-            self.power_reading_var.set(f"Arduino connected on {self.power_meter.settings['port']}")
+            self.power_reading_var.set(f"DSO-X connected on channel {self.power_meter.settings['channel']}")
+
+        return connect, done
+
+    def prepare_arduino_monitor(self):
+        if self.arduino_monitor.connected:
+            return None
+        duration = float(self.arduino_monitor_duration_var.get())
+        if not math.isfinite(duration) or not 0 < duration <= 10:
+            raise ValueError("Arduino capture span must be greater than 0 and at most 10 seconds")
+        self.arduino_monitor.configure(
+            self.arduino_monitor_port_var.get(), self.arduino_monitor_baud_var.get(), duration,
+            self.arduino_monitor_scale_var.get(), self.arduino_monitor_offset_var.get(),
+            self.arduino_monitor_unit_var.get(), "raw", 128, 0, RANGE_TRACKING_OFF)
+
+        def connect():
+            self.arduino_monitor.connect()
+            return (f"{self.arduino_monitor.settings['port']} at "
+                    f"{self.arduino_monitor.settings['baud']} baud")
+
+        def done():
+            self.arduino_monitor_status_var.set(
+                f"Connected: {self.arduino_monitor.settings['port']} at "
+                f"{self.arduino_monitor.settings['baud']} baud")
 
         return connect, done
 
@@ -999,6 +1671,7 @@ class HardwareMixin:
 
     def device_connected_now(self, key):
         return {"board": self.controller.connected, "arduino": self.power_meter.connected,
+                "arduino_monitor": self.arduino_monitor.connected,
                 "hp": self.hp_meter_session is not None, "jdsu": self.osa_output_switch.connected,
                 "newport": self.newport_controller.connected}.get(key, False)
 
@@ -1273,7 +1946,7 @@ class HardwareMixin:
             return
         reference = self.bnc_reference
         hp = self.hp_meter_session
-        self.begin_activity("power_read", "Reading Arduino power...")
+        self.begin_activity("power_read", "Reading DSO-X waveform...")
         self.read_power_button.configure(state="disabled")
 
         def acquire():
@@ -1287,7 +1960,7 @@ class HardwareMixin:
                     if range_before == range_after:
                         break
                 else:
-                    raise RuntimeError("HP range changed during every Arduino sample")
+                    raise RuntimeError("HP range changed during every DSO-X acquisition")
             except Exception as error:
                 self.after(0, lambda error=error: self.power_read_failed(str(error)))
             else:
@@ -1296,17 +1969,17 @@ class HardwareMixin:
         threading.Thread(target=acquire, daemon=True).start()
 
     def power_read_failed(self, error):
-        self.finish_activity("power_read", "Arduino power read failed")
+        self.finish_activity("power_read", "DSO-X power read failed")
         self.read_power_button.configure(state="normal")
-        messagebox.showerror("Arduino power read failed", error, parent=self)
+        messagebox.showerror("DSO-X power read failed", error, parent=self)
 
     def show_current_power(self, reading, range_dbm):
-        self.finish_activity("power_read", "Arduino power reading complete")
+        self.finish_activity("power_read", "DSO-X power reading complete")
         self.read_power_button.configure(state="normal")
         dbm = self.bnc_reference.dbm_at(reading.raw_mean, range_dbm)
         self.power_reading_var.set(
-            f"Current power: {'below ADC floor' if dbm is None else f'{dbm:.2f} dBm'} "
-            f"(ADC mean {reading.raw_mean:.2f}, HP range {range_dbm:+d} dBm, "
+            f"Current power: {'below detector floor' if dbm is None else f'{dbm:.2f} dBm'} "
+            f"(DSO-X mean {reading.raw_mean:.5g} V, HP range {range_dbm:+d} dBm, "
             f"{reading.sample_count} clean samples"
             + (f", {reading.rejected_count} rejected, {reading.jump_count} jumps" if reading.rejected_count else "")
             + (f", {reading.range_changes} range change(s), offset {reading.range_steps:+d} decade(s)"

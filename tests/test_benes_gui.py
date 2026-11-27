@@ -24,7 +24,7 @@ class ActivityProgressTests(unittest.TestCase):
                               route_arduino_var=SimpleNamespace(set=shown.append))
         reading = PowerReading(2.5, "mW", 42.0, 100)
         BenesApp.finish_route_arduino(app, reading, -40, None)
-        self.assertEqual(shown, ["Arduino: -44.79 dBm · A0 42.00 ADC · HP range -40 dBm"])
+        self.assertEqual(shown, ["DSO-X: -44.79 dBm · CH1 42 V · HP range -40 dBm"])
         available[0] = False
         BenesApp.finish_route_arduino(app, PowerReading(9.0, "mW", 90.0, 100), -40, None)
         self.assertEqual(len(shown), 1)

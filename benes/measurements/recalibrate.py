@@ -17,6 +17,7 @@ copying it to ``benes_voltage_config.json.<time>.bak``.
 from __future__ import annotations
 
 import argparse
+import csv
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Sequence
 
 from benes.measurements.calibration_analysis import CalibrationAnalysisError, find_calibration_files, load_calibration
-from benes.measurements.mzi_fit import SweepPoint, extract_calibration
+from benes.measurements.mzi_fit import SweepPoint, extract_calibration, pick_refined
 from benes.measurements.mzi_probing import Probe
 
 
@@ -39,8 +40,28 @@ class Recalibration:
     method: str
 
 
+def _refine_rows(json_path: Path) -> dict[tuple[str, str], list[SweepPoint]]:
+    """{(mzi, "cross"/"bar"): fine re-scan points} from ``refine_*`` rows of the sweeps CSV, if any."""
+    path = Path(json_path).with_name("mzi_sweeps.csv")
+    found: dict[tuple[str, str], list[SweepPoint]] = {}
+    if not path.exists():
+        return found
+    lines = [line for line in path.read_text(encoding="utf-8-sig").splitlines() if not line.startswith("#")]
+    for row in csv.DictReader(lines):
+        sweep = row.get("sweep", "")
+        if not sweep.startswith("refine_"):
+            continue
+        power_key = next((key for key in row if key.startswith("power_") and key != "power_dbm"), None)
+        value = row.get(power_key) if power_key else ""
+        found.setdefault((row["mzi"], sweep.removeprefix("refine_")), []).append(
+            SweepPoint(float(row["voltage_v"]), float(value) if value else None))
+    return found
+
+
 def recalibrate(json_path: Path | str) -> list[Recalibration]:
+    """Re-extract every MZI; a run with fine re-scans replays them on the re-extracted coarse states."""
     run = load_calibration(json_path)
+    fine = _refine_rows(Path(json_path))
     results = []
     for item in run.mzis:
         probe = Probe(item.name, item.input_port - 1, item.output_port - 1, item.bright_state == "cross", (), 0)
@@ -51,8 +72,17 @@ def recalibrate(json_path: Path | str) -> list[Recalibration]:
         except ValueError as error:
             results.append(Recalibration(item.name, item.cross_v, item.bar_v, None, None, str(error)))
             continue
-        results.append(Recalibration(item.name, item.cross_v, item.bar_v, sweep.cross.voltage, sweep.bar.voltage,
-                                     "measured"))
+        chosen, method = {"cross": sweep.cross, "bar": sweep.bar}, "measured"
+        for state, coarse in list(chosen.items()):
+            fine_points = fine.get((item.name, state))
+            if not fine_points:
+                continue
+            kind = "bright" if (state == "cross") == probe.bright_crossed else "dark"
+            # The fit is in V², so one x unit per V².
+            chosen[state] = pick_refined(kind, fine_points, sweep.fit, 1.0, coarse.voltage)[0]
+            method = "measured, fine re-scan"
+        results.append(Recalibration(item.name, item.cross_v, item.bar_v, chosen["cross"].voltage,
+                                     chosen["bar"].voltage, method))
     return results
 
 

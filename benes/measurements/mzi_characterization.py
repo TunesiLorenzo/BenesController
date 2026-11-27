@@ -32,7 +32,7 @@ import csv
 import json
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -43,7 +43,8 @@ from benes.measurements.mzi_fit import (DARK_TIE_DB, DEFAULT_MIN_EXTINCTION_DB, 
                                         EXTREME_WINDOW_RAD, FIT_TRUST_FRACTION, MZIFit, MZISweep, SweepPoint,
                                         Reading, extract_calibration, fit_mzi_response, fit_trusted, linear_fit,
                                         fitted_extremes, LIGHT_MAX_READS, LIGHT_POLL_S, LIGHT_TOLERANCE,
-                                        OSALineDetector, PowerMeterDetector, dbm_to_mw, mw_to_dbm)
+                                        OSALineDetector, PowerMeterDetector, dbm_to_mw, mw_to_dbm, pick_refined,
+                                        refine_window)
 from benes.measurements.mzi_probing import Probe
 
 CROSSTALK_SUBFOLDER = "Crosstalk_matrix"
@@ -518,10 +519,41 @@ def _session(controller, network, detector, body):
             error.add_note(f"Cleanup also failed: {cleanup}")
 
 
+def refine_states(controller, detector, probe, result, voltages, settle_s, on_point=None, stop_event=None,
+                  sleep=time.sleep) -> MZISweep:
+    """Re-scan finely around the coarse cross and bar states and keep the measured point nearest each extremum.
+
+    ``on_point(name, state, index, total, point)`` reports the fine readings. They are a separate
+    series from the coarse sweep, so they never go through the coarse sweep's ``on_point``: its
+    callers treat a repeated index as a rescan of that coarse point.
+    """
+    x_per_v2 = heater_drive(controller, probe.name, 1.0)[0]
+    v_max = max(voltages)
+    chosen, refine = {}, {}
+    for state, coarse in (("cross", result.cross), ("bar", result.bar)):
+        kind = "bright" if (state == "cross") == probe.bright_crossed else "dark"
+        volts = refine_window(result.fit, x_per_v2, coarse.voltage, v_max)
+        report = None if on_point is None else (
+            lambda name, index, total, point, state=state: on_point(name, state, index, total, point))
+        points = sweep(controller, detector, probe, probe.name, volts, settle_s, report, stop_event, sleep)
+        finish_curve_points = getattr(detector, "finish_curve_points", None)
+        if finish_curve_points is not None:
+            points = finish_curve_points(probe, volts, points)
+        point, extremum_v = pick_refined(kind, points, result.fit, x_per_v2, coarse.voltage)
+        chosen[state] = point
+        refine[state] = {"kind": kind, "coarse_voltage_v": coarse.voltage, "voltage_v": point.voltage,
+                         "fitted_extremum_v": extremum_v, "points": tuple(points)}
+    return replace(result, cross=chosen["cross"], bar=chosen["bar"], refine=refine)
+
+
 def run_calibration(controller, detector, network, steps, voltages, settle_s, save=True,
                     min_extinction_db=DEFAULT_MIN_EXTINCTION_DB, results=None, on_step=None, on_point=None,
-                    on_result=None, stop_event=None, sleep=time.sleep) -> dict[str, MZISweep]:
-    """Sweep each planned probe in order; ``results`` fills as MZIs finish."""
+                    on_result=None, stop_event=None, sleep=time.sleep, refine=True,
+                    on_refine_point=None) -> dict[str, MZISweep]:
+    """Sweep each planned probe in order; ``results`` fills as MZIs finish.
+
+    With ``refine`` each coarse cross/bar state is re-scanned finely (``refine_states``) before it is saved.
+    """
     require_ready(controller, network, voltages, settle_s)
     results = {} if results is None else results
 
@@ -544,9 +576,12 @@ def run_calibration(controller, detector, network, steps, voltages, settle_s, sa
             finish_curve_points = getattr(detector, "finish_curve_points", None)
             if finish_curve_points is not None:
                 points = finish_curve_points(probe, voltages, points)
-            controller.drive_voltage(probe.name, 0.0)
             xs, x_unit = zip(*(heater_drive(controller, probe.name, voltage) for voltage in voltages))
             result = extract_calibration(probe, points, xs, detector.unit, x_unit[0], min_extinction_db)
+            if refine:
+                result = refine_states(controller, detector, probe, result, voltages, settle_s,
+                                       on_refine_point, stop_event, sleep)
+            controller.drive_voltage(probe.name, 0.0)
             if save:
                 controller.set_calibration(probe.name, result.bar.voltage, result.cross.voltage)
             results[probe.name] = result
@@ -702,10 +737,16 @@ def _plot_values(points, unit):
 def save_calibration(folder: Path, context: dict, results: dict[str, MZISweep]) -> list[str]:
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    def refine_record(item):
+        if not item.refine:
+            return None
+        return {state: {key: value for key, value in info.items() if key != "points"}
+                for state, info in item.refine.items()}
+
     record = {**context, "mzi_calibrations": {
         name: {**_probe_record(item.probe), "cross_voltage_v": item.cross.voltage, "bar_voltage_v": item.bar.voltage,
                "extinction_db": None if math.isinf(item.extinction_db) else item.extinction_db,
-               "fit": _fit_record(item.fit)}
+               "fit": _fit_record(item.fit), "refine": refine_record(item)}
         for name, item in results.items()}}
     (folder / "mzi_calibration.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     files = ["mzi_calibration.json"]
@@ -719,6 +760,8 @@ def save_calibration(folder: Path, context: dict, results: dict[str, MZISweep]) 
                          f"reference_{unit}"])
         for name, item in results.items():
             _sweep_rows(writer, "calibration", item.probe, item.points, unit)
+            for state, info in (item.refine or {}).items():
+                _sweep_rows(writer, f"refine_{state}", item.probe, info["points"], unit)
     files.append("mzi_sweeps.csv")
     hp_bnc = context.get("hp_bnc") or {}
     range_points = hp_bnc.get("point_ranges") or {}
@@ -800,6 +843,12 @@ def save_calibration(folder: Path, context: dict, results: dict[str, MZISweep]) 
             if floor_points:
                 axis.plot(*zip(*floor_points), marker="v", linestyle="None", color="tab:orange",
                           label="Below Arduino ADC floor (limit shown)")
+        fine = sorted((point for info in (item.refine or {}).values() for point in info["points"]
+                       if point.power is not None), key=lambda point: point.voltage)
+        if fine:
+            axis.plot([point.voltage for point in fine],
+                      [mw_to_dbm(point.power) if item.unit == "mW" else point.power for point in fine],
+                      marker="+", linestyle="None", color="tab:green", label="Fine re-scan")
         axis.axvline(item.cross.voltage, color="tab:blue", linestyle="--", label=f"Cross {item.cross.voltage:g} V")
         axis.axvline(item.bar.voltage, color="tab:orange", linestyle="--", label=f"Bar {item.bar.voltage:g} V")
         axis.set(xlabel="Voltage [V]",

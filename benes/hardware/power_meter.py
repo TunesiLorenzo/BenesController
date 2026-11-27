@@ -114,8 +114,9 @@ class ArduinoPowerMeter:
             raise ValueError("Enter an Arduino serial port, for example COM3")
         if int(settings.get("baud", 0)) <= 0:
             raise ValueError("Arduino baud rate must be positive")
-        if float(settings.get("duration", 0)) <= 0:
-            raise ValueError("Sample duration must be positive")
+        duration = float(settings.get("duration", 0))
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Sample duration must be positive and finite")
         for name in ("scale", "offset"):
             if not math.isfinite(float(settings.get(name, 0))):
                 raise ValueError(f"Arduino {name} must be finite")
@@ -149,6 +150,19 @@ class ArduinoPowerMeter:
             "jump_guard_ms": float(jump_guard_ms),
             "range_tracking": str(range_tracking),
         }
+        self._validate_settings(settings)
+        self.settings = settings
+        self.save()
+
+    def configure_sampling(self, duration: object, scale: object, offset: object, unit: object) -> None:
+        """Update capture/display settings without reopening the serial port."""
+        settings = dict(self.settings)
+        settings.update(
+            duration=float(duration),
+            scale=float(scale),
+            offset=float(offset),
+            unit=str(unit).strip() or "ADC counts",
+        )
         self._validate_settings(settings)
         self.settings = settings
         self.save()

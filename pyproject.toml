@@ -7,7 +7,9 @@ name = "benes-controller"
 version = "0.1.0"
 description = "Desktop controller and measurement suite for a 6x6 Benes optical switch"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "PyVISA>=1.14",
+]
 
 [project.optional-dependencies]
 dev = [

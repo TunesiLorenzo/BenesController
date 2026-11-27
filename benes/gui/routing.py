@@ -13,8 +13,7 @@ from benes.gui.theme import (ACCENT, BG, COLORS, OSA_COLOR, PANEL, POWER_METER_C
                              ZERO_VOLT_COLOR, blend)
 from benes.gui.calibration import METER_ARDUINO_HP, METER_HP, METER_VIA_JDSU
 from benes.hardware.power_meter import RANGE_TRACKING_OFF
-from benes.measurements.arduino_hp_range import (DEFAULT_HIGH_ADC, DEFAULT_LOW_ADC, ArduinoHPRangeSweep,
-                                                 measure_bnc_reference)
+from benes.measurements.arduino_hp_range import ArduinoHPRangeSweep, measure_bnc_reference
 from benes.measurements.laser_calibration import CalibrationStopped
 from benes.measurements.mzi_characterization import mw_to_dbm
 from benes.core.heater_circuit import circuit_for
@@ -28,7 +27,7 @@ from benes.paths import app_dir
 
 # Laser changes dominate: about this long per training configuration, and per validation one [s].
 IN_PLACE_TRAIN_S, IN_PLACE_VALIDATE_S = 80, 140
-IN_PLACE_POWER_METER = "Power meter (Arduino + HP BNC)"
+IN_PLACE_POWER_METER = "Power meter (DSO-X + HP BNC)"
 IN_PLACE_OSA = "OSA (WDM lines)"
 
 
@@ -212,10 +211,10 @@ class RoutingMixin:
         self.canvas.bind("<Configure>", lambda event: self.draw())
         ttk.Label(diagram, text="Green switches have saved bar and cross voltages. Use the X, =, and 0 controls beside each MZI to set cross, bar, or 0 V; clicking an MZI still cycles the states. Type a voltage and press Enter to send it.", padding=(4, 5), wraplength=680).pack(anchor="w", fill="x")
 
-    # Jobs that own the HP meter or the Arduino stream; the header reading pauses while they run.
+    # Jobs that own the HP meter or DSO-X waveform; the header reading pauses while they run.
     ROUTE_METER_BLOCKERS = {"calibration", "crosstalk", "dataset", "mapping_scan", "power_read", "route_optimize",
                             "in_place_calibration", "wdm", "osa_read", "laser_detection", "toggle_transient",
-                            "heater_impulse", "hp_range_test", "hp_meter_test"}
+                            "heater_impulse", "hp_range_test", "hp_meter_test", "scope_live"}
 
     def route_meter_pause_reason(self):
         """Why the header reading cannot sample now, or None when it can."""
@@ -269,7 +268,7 @@ class RoutingMixin:
             return
         if not self.power_meter.connected:
             self._route_arduino_last_time = None
-            self.route_arduino_var.set("PM: — dBm (connect Arduino)")
+            self.route_arduino_var.set("PM: — dBm (connect DSO-X)")
             return
         if self.bnc_reference is None:
             self._route_arduino_last_time = None
@@ -345,7 +344,7 @@ class RoutingMixin:
         self.route_arduino_var.set(f"PM: {power} · {source}")
 
         if adc is not None or range_dbm is not None:
-            adc_text = "" if adc is None else f" | A0 {adc:.2f} ADC"
+            adc_text = "" if adc is None else f" | DSO-X {adc:.5g} V"
             range_text = "" if range_dbm is None else f" | HP range {range_dbm:+d} dBm"
             self.route_arduino_var.set(f"PM: {power}{adc_text}{range_text} | {source}")
         if range_dbm is not None and hasattr(self, "show_header_hp_range"):
@@ -361,13 +360,14 @@ class RoutingMixin:
         else:
             dbm = self.bnc_reference.dbm_at(reading.raw_mean, range_dbm)
             saturation = " · above ceiling" if reading.raw_mean >= self.power_meter.ceiling else ""
-            power = "below ADC floor" if dbm is None else f"{dbm:.2f} dBm"
+            power = "below detector floor" if dbm is None else f"{dbm:.2f} dBm"
+            channel = getattr(self.power_meter, "settings", {}).get("channel", 1)
             now = time.monotonic()
             last = self._route_arduino_last_time
             self._route_arduino_last_time = now
             cadence = f" · {1 / (now - last):.1f} updates/s" if last is not None and now > last else ""
             self.route_arduino_var.set(
-                f"Arduino: {power} · A0 {reading.raw_mean:.2f} ADC · "
+                f"DSO-X: {power} · CH{channel} {reading.raw_mean:.5g} V · "
                 f"HP range {range_dbm:+d} dBm{cadence}{saturation}")
 
             if hasattr(self, "show_header_hp_range"):
@@ -392,7 +392,7 @@ class RoutingMixin:
             pass
 
     def start_bnc_reference(self):
-        """Pair one steady HP GPIB power reading with Arduino BNC counts.
+        """Pair one steady HP GPIB power reading with the DSO-X BNC voltage.
 
         With the Newport controller connected, only the chosen input is lit;
         with the JDSU connected, it is routed to the chosen output. Both return
@@ -401,7 +401,7 @@ class RoutingMixin:
         if self._bnc_reference_busy:
             return
         if not self.power_meter.connected or self.hp_meter_session is None or self.hp_meter_busy:
-            messagebox.showerror("BNC reference unavailable", "Connect both Arduino and HP 8152A first.",
+            messagebox.showerror("BNC reference unavailable", "Connect both the DSO-X and HP 8152A first.",
                                  parent=self)
             return
         source, output = int(self.bnc_input_var.get()), int(self.bnc_output_var.get())
@@ -411,7 +411,7 @@ class RoutingMixin:
                 self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
                                           self.laser_settle_var.get())
             except ValueError as error:
-                self.route_arduino_var.set(f"Arduino: — dBm (laser settings: {error})")
+                self.route_arduino_var.set(f"DSO-X: — dBm (laser settings: {error})")
                 return
             self.newport_panel.busy = True
             self.newport_panel.render()
@@ -425,7 +425,7 @@ class RoutingMixin:
         self.bnc_reference_button.configure(state="disabled")
         where = (f"input {source}" if use_lasers else "the present light (Newport not connected)") + (
             f" → output {output}" if switch else "")
-        self.route_arduino_var.set(f"Arduino: measuring dBm reference from {where}...")
+        self.route_arduino_var.set(f"DSO-X: measuring dBm reference from {where}...")
 
         def acquire():
             hp = self.hp_meter_session
@@ -485,11 +485,11 @@ class RoutingMixin:
         self.refresh_hp_connection_buttons()
         self.bnc_reference_button.configure(state="normal")
         if error:
-            self.route_arduino_var.set(f"Arduino: — dBm ({error})")
+            self.route_arduino_var.set(f"DSO-X: — dBm ({error})")
         else:
             self.bnc_reference = reference
             self.route_arduino_var.set(
-                f"Arduino: reference {reference.dbm:.2f} dBm at {reference.adc:.2f} ADC "
+                f"DSO-X: reference {reference.dbm:.2f} dBm at {reference.adc:.5g} V "
                 f"(HP range {reference.range_dbm:+d} dBm)")
 
     def toggle_voltage_optimizer(self):
@@ -567,11 +567,11 @@ class RoutingMixin:
                               close_osa, claim, switch)
 
     def meter_optimizer_setup(self):
-        """The Arduino through the HP BNC output; the Newport lights the inputs one at a time."""
+        """The DSO-X through the HP BNC output; the Newport lights the inputs one at a time."""
         if not self.controller.connected:
             raise RuntimeError("Connect the voltage board first (Hardware)")
         if not self.power_meter.connected or self.hp_meter_session is None:
-            raise RuntimeError("Connect both the Arduino and the HP 8152A first")
+            raise RuntimeError("Connect both the DSO-X and the HP 8152A first")
         if self.hp_meter_busy:
             raise RuntimeError("Stop the HP meter stream or test first")
         if self.bnc_reference is None:
@@ -584,7 +584,7 @@ class RoutingMixin:
         try:
             low_adc, high_adc = float(self.hp_bnc_low_adc_var.get()), float(self.hp_bnc_high_adc_var.get())
         except ValueError:
-            low_adc, high_adc = DEFAULT_LOW_ADC, DEFAULT_HIGH_ADC
+            low_adc, high_adc = 0.05, 0.8
         use_lasers = self.newport_controller.connected and not self.newport_panel.busy
         sources = [self.source] if self.source is not None else list(range(self.network.size))
         if len(sources) > 1 and not use_lasers:

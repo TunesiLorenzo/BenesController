@@ -199,6 +199,15 @@ class HP8152ATests(unittest.TestCase):
             meter.read_dbm()
         meter.disconnect()
 
+    def test_over_range_sentinel_is_not_a_power(self):
+        # On a fixed range the meter answers +999.99 when the light is too bright for it.
+        instrument = FakeInstrument(readings=("999.99", "-25.0"))
+        meter = HP8152A(resource_manager_factory=lambda: FakeManager(instrument), sleep=lambda _: None)
+        meter.connect()
+        self.assertIsNone(meter.read_dbm_or_none())
+        self.assertEqual(meter.read_dbm_or_none(), -25.0)
+        meter.disconnect()
+
     def test_remote_range_diagnostic_reports_refusal_and_restores_both_channels(self):
         class DiagnosticInstrument(FakeInstrument):
             def __init__(self):

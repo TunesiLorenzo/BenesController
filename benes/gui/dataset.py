@@ -17,6 +17,10 @@ from benes.measurements.dataset_registry import (analyze_dataset, create_dataset
                                                  write_coverage_report)
 from benes.measurements.dataset_view import (format_transmission_share, load_output_spectra, load_target_summary,
                                              load_total_power_history, saved_dataset_scans, saved_scan_entry)
+from benes.measurements.measurement_control import CalibrationStopped, select_output
+from benes.measurements.pm_permutation import (DRIVE_ELECTRICAL, DRIVE_IN_PLACE, DRIVE_LABELS, DRIVE_TABLE,
+                                               drive_voltages, matrix_record, measure_matrix, routed_summary,
+                                               save_matrix)
 from benes.measurements.spectrum_export import write_spectra
 from benes.measurements.wdm_comb import (INPUTS, create_wdm_folder, evaluate_configuration,
                                          power_ratio_db, routed_wavelengths, save_wdm_scan, scan_outputs,
@@ -125,7 +129,17 @@ class DatasetMixin:
 
         batch = ttk.LabelFrame(controls, text="Fill dataset from hardware", padding=10)
         batch.pack(fill="x", pady=(12, 0))
-        ttk.Label(batch, text=("Uses the saved six-laser OSA configuration and records all six routed pairs at "
+        drive_row = ttk.Frame(batch)
+        drive_row.pack(fill="x")
+        ttk.Label(drive_row, text="Drive").pack(side="left")
+        self.dataset_drive_var = tk.StringVar(value=DRIVE_LABELS[DRIVE_ELECTRICAL])
+        ttk.Combobox(drive_row, textvariable=self.dataset_drive_var, values=tuple(DRIVE_LABELS.values()),
+                     state="readonly", width=20).pack(side="left", padx=(8, 0))
+        ttk.Label(batch, text=("Cold table: calibrated voltages as they are. Cold + electrical: each heater gets "
+                               "its single-switch power back through the shared-ground circuit. In-place model: "
+                               "the trained model through the same circuit. Used by every batch below."),
+                  wraplength=280, foreground="#9baec6").pack(anchor="w", pady=(4, 8))
+        ttk.Label(batch, text=("OSA: uses the saved six-laser OSA configuration and records all six routed pairs at "
                                "each control state."), wraplength=280).pack(anchor="w")
         self.dataset_active_scan_button = ttk.Button(
             batch, text="Scan active control state", style="Accent.TButton",
@@ -137,6 +151,23 @@ class DatasetMixin:
         self.dataset_states_scan_button = ttk.Button(
             batch, text="Run all 4096 switch states", command=lambda: self.start_dataset_batch("states"))
         self.dataset_states_scan_button.pack(fill="x", pady=(5, 0))
+        ttk.Label(batch, text=("Power meter: lights one input at a time and reads all six outputs through the JDSU "
+                               "with the HP 8152A in dBm over GPIB (36 readings per permutation, autorange)."),
+                  wraplength=280).pack(anchor="w", pady=(10, 0))
+        settle_row = ttk.Frame(batch)
+        settle_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(settle_row, text="Output settle [s]").pack(side="left")
+        self.dataset_pm_settle_var = tk.StringVar(value="0.5")
+        ttk.Entry(settle_row, textvariable=self.dataset_pm_settle_var, width=6).pack(side="left", padx=(6, 12))
+        ttk.Label(settle_row, text="MZI settle [s]").pack(side="left")
+        self.dataset_pm_drive_settle_var = tk.StringVar(value="1.0")
+        ttk.Entry(settle_row, textvariable=self.dataset_pm_drive_settle_var, width=6).pack(side="left", padx=(6, 0))
+        self.dataset_pm_active_button = ttk.Button(
+            batch, text="Power meter: active permutation", command=lambda: self.start_pm_batch("active"))
+        self.dataset_pm_active_button.pack(fill="x", pady=(6, 0))
+        self.dataset_pm_all_button = ttk.Button(
+            batch, text="Power meter: all 720 permutations", command=lambda: self.start_pm_batch("all"))
+        self.dataset_pm_all_button.pack(fill="x", pady=(5, 0))
         self.dataset_batch_stop_button = ttk.Button(batch, text="Stop after current output", command=self.stop_dataset_batch,
                                                     state="disabled")
         self.dataset_batch_stop_button.pack(fill="x", pady=(5, 0))
@@ -363,6 +394,7 @@ class DatasetMixin:
                                    self.controller.settings["calibration"][name]["straight"] is None]
             if missing_calibration:
                 raise ValueError("Calibrate every MZI before automatically applying control states")
+            drive = self.dataset_drive_context()
             if scope == "active":
                 configurations = [(self.active_dataset_permutation(), dict(self.network.states))]
             elif scope == "all":
@@ -398,9 +430,8 @@ class DatasetMixin:
         self.update_activity("dataset", time_left="calculating...")
         batch_started_at = time.monotonic()
         self.dataset_batch_stop_event = threading.Event()
-        self.dataset_active_scan_button.configure(state="disabled")
-        self.dataset_all_scan_button.configure(state="disabled")
-        self.dataset_states_scan_button.configure(state="disabled")
+        for button in self.dataset_batch_buttons():
+            button.configure(state="disabled")
         self.dataset_batch_stop_button.configure(state="normal")
         self.evaluate_button.configure(state="disabled")
         self.set_osa_reading(True)
@@ -423,7 +454,7 @@ class DatasetMixin:
                 for index, (permutation, states) in enumerate(configurations, start=1):
                     if stop_event.is_set():
                         break
-                    self.controller.apply_calibrated_states(states)
+                    applied = self.drive_dataset_states(states, drive)
                     self.network.states.update(states)
                     self.zero_volt_switches.clear()
                     mapping = self.network.mapping()
@@ -452,7 +483,7 @@ class DatasetMixin:
                         "permutation": list(permutation), "assignment": assignment,
                         "half_window_nm": settings["half_window_nm"], "settle_s": settings["settle_s"],
                         "switch_states": {name: "cross" if crossed else "bar" for name, crossed in states.items()},
-                        "batch_scope": scope,
+                        "batch_scope": scope, "drive": drive[0], "applied_voltages": applied,
                     }
                     folder = create_wdm_folder(app_dir())
                     files = save_wdm_scan(folder, results, context, comment)
@@ -479,7 +510,7 @@ class DatasetMixin:
                     except Exception as restore_error:
                         error = error or f"Could not restore the laser states: {restore_error}"
                 try:
-                    self.controller.apply_calibrated_states(original_states)
+                    self.drive_dataset_states(original_states, drive)
                 except Exception as restore_error:
                     error = error or f"Could not restore the original control state: {restore_error}"
                 self.network.states.update(original_states)
@@ -487,6 +518,191 @@ class DatasetMixin:
             self.after(0, lambda: self.finish_dataset_batch(saved, len(configurations), error, stop_event.is_set()))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def dataset_drive_context(self):
+        """(mode, circuit, model) for the selected Drive; call on the Tk thread."""
+        mode = {label: key for key, label in DRIVE_LABELS.items()}[self.dataset_drive_var.get()]
+        circuit = None if mode == DRIVE_TABLE else self.heater_circuit()
+        model = getattr(self, "in_place_model", None) if mode == DRIVE_IN_PLACE else None
+        if mode == DRIVE_IN_PLACE and model is None:
+            raise ValueError("No in-place model is loaded; run In-place calibration or choose another Drive")
+        # Fail now, not mid-batch, if a state has no calibrated voltage.
+        drive_voltages(mode, self.controller.settings["calibration"], dict(self.network.states), circuit, model)
+        return mode, circuit, model
+
+    def drive_dataset_states(self, states, drive) -> dict[str, float]:
+        """Drive ``states`` with the selected mode; returns the voltages sent."""
+        mode, circuit, model = drive
+        voltages = drive_voltages(mode, self.controller.settings["calibration"], states, circuit, model)
+        for name, voltage in voltages.items():
+            self.controller.drive_voltage(name, voltage)
+        return voltages
+
+    def start_pm_batch(self, scope):
+        """Fill the dataset with power-meter matrices: one laser at a time, HP dBm over GPIB."""
+        if self.dataset_batch_running or self.wdm_running:
+            return
+        try:
+            if self.measurement_busy():
+                raise RuntimeError("Wait for the current measurement to finish")
+            root = self.dataset_root()
+            if not (root / "benes_dataset.json").exists():
+                raise ValueError("Initialize the dataset before filling it from hardware")
+            if not self.controller.connected:
+                raise RuntimeError("Connect the voltage board before filling the dataset")
+            switch = self.osa_output_switch
+            if not switch.connected:
+                raise RuntimeError("Connect the JDSU output switch: each output is read through it")
+            if not self.newport_controller.connected:
+                raise RuntimeError("Connect the Newport laser controller: each input is lit in turn")
+            if self.newport_panel.busy:
+                raise RuntimeError("Wait for the Newport command to finish")
+            if self.hp_meter_busy:
+                raise RuntimeError("Stop the HP meter stream or test first")
+            missing = [name for name in self.network.switches
+                       if None in (self.controller.settings["calibration"][name]["cross"],
+                                   self.controller.settings["calibration"][name]["straight"])]
+            if missing:
+                raise ValueError("Calibrate every MZI before automatically applying control states")
+            try:
+                settle_s = float(self.dataset_pm_settle_var.get())
+                drive_settle_s = float(self.dataset_pm_drive_settle_var.get())
+            except ValueError:
+                raise ValueError("Settle times must be numbers of seconds") from None
+            if not (0 <= settle_s <= 10 and 0 <= drive_settle_s <= 30):
+                raise ValueError("Output settle must be 0–10 s and MZI settle 0–30 s")
+            options = self.hp_meter_options()
+            hp_options = {**options, "range": "Auto"}
+            channel = 1 if options["channel"] == "A" else 2
+            self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
+                                      self.laser_settle_var.get())
+            drive = self.dataset_drive_context()
+            if scope == "active":
+                configurations = [(self.active_dataset_permutation(), dict(self.network.states))]
+            else:
+                complete = {item["permutation"] for item in analyze_dataset(root)["configurations"]
+                            if item["complete"]}
+                configurations = [item for item in self.all_permutation_control_states() if item[0] not in complete]
+                if not configurations:
+                    messagebox.showinfo("Dataset complete", "Every one of the 720 permutations is already "
+                                        "complete in this dataset.", parent=self)
+                    return
+            assignment = dict(self.wdm_plan.assignment)
+            per_permutation_s = (drive_settle_s + 6 * self.laser_bank.settings["settle_s"]
+                                 + 36 * (settle_s + 0.5))
+            hours = len(configurations) * per_permutation_s / 3600
+            if not messagebox.askyesno(
+                    "Power-meter dataset",
+                    f"Drive ({self.dataset_drive_var.get()}) and measure {len(configurations)} permutation(s), "
+                    f"lighting one input at a time and reading all six outputs with the HP 8152A (autorange). "
+                    f"Estimated {hours:.1f} h (about {per_permutation_s:.0f} s per permutation). Continue?",
+                    parent=self):
+                return
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror("Power-meter dataset unavailable", str(error), parent=self)
+            return
+
+        original_states = dict(self.network.states)
+        comment = self.dataset_comment_var.get()
+        self.dataset_batch_running = True
+        self.hp_meter_busy = "dataset_pm"
+        self.refresh_hp_connection_buttons()
+        self.begin_activity("dataset", "Power-meter dataset...", len(configurations))
+        self.remember_bench("dataset")
+        self.update_activity("dataset", time_left="calculating...")
+        started = time.monotonic()
+        self.dataset_batch_stop_event = stop_event = threading.Event()
+        for button in self.dataset_batch_buttons():
+            button.configure(state="disabled")
+        self.dataset_batch_stop_button.configure(state="normal")
+        self.evaluate_button.configure(state="disabled")
+        self.set_osa_reading(True)
+        self.claim_osa_lasers(True)
+        for tab in (self.route_tab, self.hardware_tab, self.calibration_tab, self.heater_dynamics_tab):
+            self.set_tab_state(tab, "disabled")
+        self.dataset_status_var.set(f"Power meter: {len(configurations)} permutation(s) to measure...")
+
+        def worker():
+            saved, error, release, lasers_started = 0, None, None, False
+            try:
+                meter, release = self.acquire_hp_meter(hp_options)
+                self.laser_bank.begin()
+                lasers_started = True
+
+                def set_wavelength(input_port):
+                    wavelength = assignment.get(str(input_port))
+                    if wavelength:
+                        meter.configure(channel, float(wavelength), None)
+
+                for index, (permutation, states) in enumerate(configurations, start=1):
+                    if stop_event.is_set():
+                        break
+                    applied = self.drive_dataset_states(states, drive)
+                    self.network.states.update(states)
+                    time.sleep(drive_settle_s)
+
+                    def on_reading(input_port, output, value, index=index):
+                        text = "below range" if value is None else f"{value:.2f} dBm"
+                        self.after(0, lambda: self.update_activity(
+                            "dataset", detail=f"Power meter {index}/{len(configurations)}: "
+                                              f"in {input_port} → out {output}: {text}"))
+
+                    readings = measure_matrix(
+                        meter.read_dbm_or_none, self.laser_bank,
+                        lambda output: select_output(switch, output),
+                        settle_s=settle_s, set_wavelength=set_wavelength, stop=stop_event, on_reading=on_reading)
+                    record = matrix_record(permutation, readings, {
+                        "drive": drive[0], "applied_voltages": applied, "assignment": assignment,
+                        "switch_states": {name: "cross" if crossed else "bar" for name, crossed in states.items()},
+                        "output_settle_s": settle_s, "mzi_settle_s": drive_settle_s,
+                        "laser_settle_s": self.laser_bank.settings["settle_s"], "hp": hp_options,
+                        "batch_scope": f"pm_{scope}", "comment": comment})
+                    folder = save_measurement(
+                        root, source="Power meter matrix", permutation=permutation, input_ports=list(range(1, 7)),
+                        output_ports=list(range(1, 7)), mode="cartesian", files=["pm_matrix.json", "pm_matrix.csv"],
+                        comment=comment, extra={"drive": drive[0], "batch_scope": f"pm_{scope}"})
+                    save_matrix(folder, record)
+                    saved += 1
+                    median, worst = routed_summary(record)
+                    eta = estimated_time_left(time.monotonic() - started, saved, len(configurations))
+                    self.after(0, lambda i=index, p=permutation, m=median, w=worst, eta=eta: (
+                        self.update_activity("dataset", done=i, time_left=eta,
+                                             detail=f"Power meter: saved {i}/{len(configurations)}"),
+                        self.dataset_status_var.set(
+                            f"{i}/{len(configurations)} {' '.join(map(str, p))}: routed median {m:.1f} dBm, "
+                            f"worst isolation {w:.1f} dB")))
+            except CalibrationStopped:
+                pass
+            except Exception as failure:
+                error = str(failure)
+            finally:
+                if lasers_started:
+                    try:
+                        self.laser_bank.finish()
+                    except Exception as failure:
+                        error = error or f"Could not restore the laser states: {failure}"
+                if release is not None:
+                    try:
+                        release()
+                    except Exception as failure:
+                        error = error or f"Could not restore the HP 8152A settings: {failure}"
+                try:
+                    self.drive_dataset_states(original_states, drive)
+                except Exception as failure:
+                    error = error or f"Could not restore the original control state: {failure}"
+                self.network.states.update(original_states)
+            self.after(0, lambda: self.finish_pm_batch(saved, len(configurations), error, stop_event.is_set()))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_pm_batch(self, saved, total, error, stopped):
+        self.hp_meter_busy = None
+        self.refresh_hp_connection_buttons()
+        self.finish_dataset_batch(saved, total, error, stopped)
+
+    def dataset_batch_buttons(self):
+        return (self.dataset_active_scan_button, self.dataset_all_scan_button, self.dataset_states_scan_button,
+                self.dataset_pm_active_button, self.dataset_pm_all_button)
 
     def all_permutation_control_states(self):
         """One valid MZI state map for each of the 720 output permutations."""
@@ -771,16 +987,15 @@ class DatasetMixin:
     def stop_dataset_batch(self):
         if self.dataset_batch_stop_event is not None:
             self.dataset_batch_stop_event.set()
-            self.dataset_status_var.set("Stopping after the current OSA output...")
+            self.dataset_status_var.set("Stopping after the current output reading...")
 
     def finish_dataset_batch(self, saved, total, error, stopped):
         self.dataset_batch_running = False
         self.finish_activity("dataset", f"Dataset acquisition {'failed' if error else 'stopped' if stopped else 'complete'}: "
                              f"{saved}/{total} configurations saved")
         self.dataset_batch_stop_event = None
-        self.dataset_active_scan_button.configure(state="normal")
-        self.dataset_all_scan_button.configure(state="normal")
-        self.dataset_states_scan_button.configure(state="normal")
+        for button in self.dataset_batch_buttons():
+            button.configure(state="normal")
         self.dataset_batch_stop_button.configure(state="disabled")
         self.evaluate_button.configure(state="normal")
         self.set_osa_reading(False)

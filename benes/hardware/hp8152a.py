@@ -329,9 +329,13 @@ class HP8152A:
         return power
 
     def read_dbm_or_none(self, timeout_s=10):
-        """Return None for the meter's out-of-range sentinel, otherwise dBm."""
+        """Return None for the meter's out-of-range sentinels, otherwise dBm.
+
+        Below range the meter returns -999.99; above a fixed range it returns +999.99, which is not a
+        power either (the head stops at about +3 dBm).
+        """
         power = self._read_value(timeout_s)
-        return None if power <= -900 else power
+        return None if abs(power) >= 900 else power
 
     def read_mw(self, timeout_s=10):
         """Read signed linear power in mW, preserving zero and offset noise.
@@ -404,7 +408,7 @@ class HP8152A:
             try:
                 self._sleep(settle_s)
                 power = self._read_value_unlocked()
-                return None if power <= -900 else power
+                return None if abs(power) >= 900 else power
             finally:
                 self._set_fixed_analog_range_unlocked(channel, fixed_range_dbm)
 
