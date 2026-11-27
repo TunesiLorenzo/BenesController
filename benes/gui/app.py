@@ -14,6 +14,7 @@ from benes.hardware.hp8152a import DEFAULT_RESOURCE
 from benes.hardware.osa_output_switch import OUTPUTS, OSAOutputSwitch
 from benes.hardware.dsox2022a import DSOX2022APowerMeter
 from benes.hardware.power_meter import ArduinoPowerMeter
+from benes.hardware.visa_resources import close_default_resource_managers
 from benes.hardware.voltage_controller import BenesVoltageController
 from benes.measurements.wdm_comb import WDMPlan, line_powers
 from benes.gui.bench import BenchMixin
@@ -504,6 +505,8 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
                 disconnect()
             except Exception as error:
                 errors.append(f"{label} did not disconnect: {error}")
+        errors += [f"VISA resource manager did not close: {error}"
+                   for error in close_default_resource_managers()]
         return errors
 
     def detach_newport(self):

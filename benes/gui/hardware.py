@@ -186,6 +186,7 @@ class HardwareMixin:
         self.scope_live_thread = None
         self.scope_live_poll_id = None
         self.scope_live_queue = Queue(maxsize=2)
+        self.scope_live_figure = None
 
         arduino = ttk.LabelFrame(arduino_page, text="Arduino ADC comparison input", padding=(18, 12))
         arduino.pack(fill="x")
@@ -229,6 +230,7 @@ class HardwareMixin:
         self.arduino_live_thread = None
         self.arduino_live_poll_id = None
         self.arduino_live_queue = Queue(maxsize=2)
+        self.arduino_live_figure = None
 
         self.build_hp_meter_page(hp_page)
         self.build_voltage_scan_page(scan_page)
@@ -912,6 +914,8 @@ class HardwareMixin:
     def disconnect_power_meter(self):
         if self.scope_live_window is not None:
             self.close_scope_live_plotter()
+        elif self.scope_live_stop is not None:
+            self.scope_live_stop.set()
         self.power_meter.disconnect()
         self.bnc_reference = None
         self._approved_unsafe_voltages.clear()
@@ -948,6 +952,8 @@ class HardwareMixin:
     def disconnect_arduino_monitor(self):
         if self.arduino_live_window is not None:
             self.close_arduino_live_plotter()
+        elif self.arduino_live_stop is not None:
+            self.arduino_live_stop.set()
         self.arduino_monitor.disconnect()
         self.arduino_monitor_status_var.set("Arduino comparison disconnected")
 
@@ -961,6 +967,13 @@ class HardwareMixin:
                 return
             except tk.TclError:
                 self.scope_live_window = None
+        if self.scope_live_thread is not None:
+            if self.scope_live_thread.is_alive():
+                messagebox.showinfo("DSO-X live plot", "The previous acquisition is still stopping.", parent=self)
+                return
+            self.scope_live_thread = None
+            self.scope_live_stop = None
+            self.scope_live_mode = None
         if not self.power_meter.connected:
             messagebox.showerror("DSO-X live plot", "Connect the DSO-X 2022A first.", parent=self)
             return
@@ -998,6 +1011,7 @@ class HardwareMixin:
         self.scope_live_stop_button.pack(side="left")
 
         figure = Figure(figsize=(8, 4.8), dpi=100)
+        self.scope_live_figure = figure
         self.scope_live_axes = figure.add_subplot(111)
         self.scope_live_axes.set(xlabel="Time [s]", ylabel="Voltage [V]")
         self.scope_live_axes.grid(True, alpha=0.3)
@@ -1112,6 +1126,7 @@ class HardwareMixin:
     def stop_scope_live_plotter(self):
         if self.scope_live_stop is not None:
             self.scope_live_stop.set()
+            self.power_meter.cancel_pending_io()
             if self.scope_live_window is not None:
                 self.scope_live_stop_button.configure(state="disabled")
                 self.scope_live_status_var.set("Stopping after the current acquisition…")
@@ -1205,16 +1220,27 @@ class HardwareMixin:
         window, self.scope_live_window = self.scope_live_window, None
         if self.scope_live_stop is not None:
             self.scope_live_stop.set()
+            self.power_meter.cancel_pending_io()
         if self.scope_live_poll_id is not None:
             try:
                 self.after_cancel(self.scope_live_poll_id)
             except tk.TclError:
                 pass
             self.scope_live_poll_id = None
-        self.scope_live_stop = None
-        self.scope_live_thread = None
-        self.scope_live_mode = None
+        if self.scope_live_thread is None or not self.scope_live_thread.is_alive():
+            self.scope_live_stop = None
+            self.scope_live_thread = None
+            self.scope_live_mode = None
         self.finish_activity("scope_live", "DSO-X live plot closed")
+        figure, self.scope_live_figure = self.scope_live_figure, None
+        if figure is not None:
+            figure.clear()
+        self.scope_live_canvas = None
+        self.scope_live_axes = None
+        self.scope_live_line = None
+        self.scope_live_mean_line = None
+        self.scope_live_last_waveform = None
+        self.scope_live_last_arrival = None
         if window is not None:
             try:
                 window.destroy()
@@ -1231,6 +1257,13 @@ class HardwareMixin:
                 return
             except tk.TclError:
                 self.arduino_live_window = None
+        if self.arduino_live_thread is not None:
+            if self.arduino_live_thread.is_alive():
+                messagebox.showinfo("Arduino live plot", "The previous acquisition is still stopping.", parent=self)
+                return
+            self.arduino_live_thread = None
+            self.arduino_live_stop = None
+            self.arduino_live_mode = None
         if not self.arduino_monitor.connected:
             messagebox.showerror("Arduino live plot", "Connect the Arduino comparison input first.", parent=self)
             return
@@ -1270,6 +1303,7 @@ class HardwareMixin:
         self.arduino_live_stop_button.pack(side="left")
 
         figure = Figure(figsize=(8, 4.8), dpi=100)
+        self.arduino_live_figure = figure
         self.arduino_live_axes = figure.add_subplot(111)
         unit = self.arduino_monitor.settings["unit"]
         self.arduino_live_axes.set(xlabel="Time [s]", ylabel=f"Arduino reading [{unit}]")
@@ -1510,10 +1544,20 @@ class HardwareMixin:
             except tk.TclError:
                 pass
             self.arduino_live_poll_id = None
-        self.arduino_live_stop = None
-        self.arduino_live_thread = None
-        self.arduino_live_mode = None
+        if self.arduino_live_thread is None or not self.arduino_live_thread.is_alive():
+            self.arduino_live_stop = None
+            self.arduino_live_thread = None
+            self.arduino_live_mode = None
         self.finish_activity("arduino_live", "Arduino live plot closed")
+        figure, self.arduino_live_figure = self.arduino_live_figure, None
+        if figure is not None:
+            figure.clear()
+        self.arduino_live_canvas = None
+        self.arduino_live_axes = None
+        self.arduino_live_line = None
+        self.arduino_live_mean_line = None
+        self.arduino_live_last_waveform = None
+        self.arduino_live_last_arrival = None
         if window is not None:
             try:
                 window.destroy()

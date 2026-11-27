@@ -2,8 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from benes.hardware.dsox2022a import DSOX2022APowerMeter
+from benes.hardware.osa_output_switch import OSAOutputSwitch
+from benes.hardware.visa_resources import close_default_resource_managers
 
 
 class FakeScope:
@@ -11,7 +15,11 @@ class FakeScope:
         self.identity = identity
         self.writes = []
         self.closed = False
+        self.clear_calls = 0
         self.chunk_size = 20_480
+
+    def clear(self):
+        self.clear_calls += 1
 
     def query(self, command):
         if command == "*IDN?":
@@ -78,6 +86,7 @@ class DSOX2022APowerMeterTests(unittest.TestCase):
         meter.disconnect()
         self.assertTrue(scope.closed)
         self.assertTrue(manager.closed)
+        self.assertGreaterEqual(scope.clear_calls, 2)
 
     def test_auto_discovers_and_persists_the_scope_resource(self):
         meter, _scope, manager = self.meter(resource="AUTO")
@@ -100,6 +109,23 @@ class DSOX2022APowerMeterTests(unittest.TestCase):
             meter.configure_acquisition(501, 1000)
         with self.assertRaisesRegex(ValueError, "1,000,000"):
             meter.configure_acquisition(1, 1_000_001)
+
+    def test_default_visa_manager_survives_other_device_enumeration_until_shutdown(self):
+        configured, scope, manager = self.meter()
+        meter = DSOX2022APowerMeter(configured.config_path)
+        self.addCleanup(close_default_resource_managers)
+        pyvisa = SimpleNamespace(ResourceManager=lambda: manager)
+        with patch.dict("sys.modules", {"pyvisa": pyvisa}):
+            meter.connect()
+            switch = OSAOutputSwitch(config_path=configured.config_path.with_name("switch.json"))
+            self.assertEqual(switch.list_resources(), ("USB0::scope::INSTR",))
+            self.assertFalse(manager.closed)
+            self.assertEqual(meter.read_current_power().sample_count, 3)
+            meter.disconnect()
+            self.assertTrue(scope.closed)
+            self.assertFalse(manager.closed)
+            self.assertEqual(close_default_resource_managers(), [])
+            self.assertTrue(manager.closed)
 
 
 if __name__ == "__main__":

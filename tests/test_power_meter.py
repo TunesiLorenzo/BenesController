@@ -56,6 +56,19 @@ class ArduinoPowerMeterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "positive and finite"):
                 meter.configure_sampling(duration, 1, 0, "ADC counts")
 
+    def test_failed_serial_close_does_not_leave_a_stale_connected_handle(self):
+        sampler = SimpleNamespace(
+            open_arduino=lambda **kwargs: self.serial,
+            close_arduino=lambda _serial: (_ for _ in ()).throw(OSError("close failed")),
+        )
+        meter = ArduinoPowerMeter(self.path, sampler_loader=lambda: sampler)
+        meter.configure("COM9", 2_000_000, 0.1, 1, 0, "ADC counts", "raw")
+        meter.connect()
+        with self.assertRaisesRegex(OSError, "close failed"):
+            meter.disconnect()
+        self.assertFalse(meter.connected)
+        self.assertIsNone(meter.sampler)
+
     def test_dual_stream_pairs_survive_split_frames_and_power_uses_a0(self):
         def frame(optical, electrical, sequence):
             return [0xA5, 0x5A, optical, electrical, sequence,

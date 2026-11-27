@@ -206,13 +206,15 @@ class ArduinoPowerMeter:
 
     def _disconnect_unlocked(self) -> None:
         if self.serial is not None:
+            serial, sampler = self.serial, self.sampler
             try:
                 if self._raw_running:
                     self.stop_stream()
             finally:
-                self.sampler.close_arduino(self.serial)
                 self.serial = None
+                self.sampler = None
                 self._calibration_capture = False
+                sampler.close_arduino(serial)
 
     def begin_calibration_curve(self) -> None:
         """Retain range flags during voltage settling for one MZI sweep."""

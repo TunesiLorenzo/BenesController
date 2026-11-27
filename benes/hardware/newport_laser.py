@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
+from benes.hardware.visa_resources import remember_default_resource_manager
+
 
 DEFAULT_RESOURCE = "GPIB0::19::INSTR"
 SLOT_COUNT = 16
@@ -56,6 +58,8 @@ class NewportLaserController:
             else:
                 factory = self._factory
             manager = factory()
+            if self._factory is None:
+                remember_default_resource_manager(manager)
             instrument = None
             try:
                 instrument = manager.open_resource(self.resource)
@@ -73,7 +77,8 @@ class NewportLaserController:
             except Exception:
                 if instrument is not None:
                     instrument.close()
-                manager.close()
+                if self._factory is not None:
+                    manager.close()
                 raise
             self.manager, self.instrument = manager, instrument
             self.modules = [ModuleState(model.strip()) for model in equipment[1:]]
@@ -85,10 +90,12 @@ class NewportLaserController:
                 if self.instrument is not None:
                     self.instrument.close()
             finally:
-                if self.manager is not None:
-                    self.manager.close()
-                self.instrument = self.manager = None
-                self.modules = [ModuleState() for _ in range(SLOT_COUNT)]
+                try:
+                    if self.manager is not None and self._factory is not None:
+                        self.manager.close()
+                finally:
+                    self.instrument = self.manager = None
+                    self.modules = [ModuleState() for _ in range(SLOT_COUNT)]
 
     def _module(self, slot):
         if not self.connected:

@@ -102,7 +102,8 @@ class ElectricalJumpTests(unittest.TestCase):
         self.assertAlmostEqual(predicted, 70.0 * prediction.relative_change)
         self.assertTrue(math.isfinite(predicted) and predicted < 0)
         csv_path = write_prediction(scan, [(measured, prediction, predicted)], fits)
-        rows = list(csv.DictReader(csv_path.open(encoding="utf-8")))
+        with csv_path.open(encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
         self.assertEqual(rows[0]["path_mzi"], path[0])
 
 

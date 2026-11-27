@@ -7,6 +7,8 @@ import re
 import threading
 import time
 
+from benes.hardware.visa_resources import remember_default_resource_manager
+
 
 DEFAULT_RESOURCE = "GPIB0::23::INSTR"
 RANGES_DBM = tuple(range(-90, 31, 10))
@@ -117,6 +119,8 @@ class HP8152A:
         else:
             factory = self._factory
         manager = factory()
+        if self._factory is None:
+            remember_default_resource_manager(manager)
         instrument = None
         try:
             instrument = manager.open_resource(self.resource)

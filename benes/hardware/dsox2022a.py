@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from benes.hardware.power_meter import PowerReading, RANGE_TRACKING_OFF
+from benes.hardware.visa_resources import remember_default_resource_manager
 from benes.paths import app_dir
 
 
@@ -152,7 +153,11 @@ class DSOX2022APowerMeter:
             import pyvisa
         except ImportError as error:
             raise RuntimeError("PyVISA is required to connect the DSO-X 2022A") from error
-        return pyvisa.ResourceManager()
+        return remember_default_resource_manager(pyvisa.ResourceManager())
+
+    def _close_private_resource_manager(self, manager) -> None:
+        if manager is not None and self._resource_manager_factory is not None:
+            manager.close()
 
     @staticmethod
     def _is_expected_scope(identity: str) -> bool:
@@ -230,12 +235,13 @@ class DSOX2022APowerMeter:
                 except Exception:
                     pass
             try:
-                manager.close()
+                self._close_private_resource_manager(manager)
             except Exception:
                 pass
             raise
 
     def disconnect(self) -> None:
+        self.cancel_pending_io()
         with self._read_lock:
             scope, manager = self.scope, self.resource_manager
             self.scope = None
@@ -246,8 +252,17 @@ class DSOX2022APowerMeter:
                 try:
                     scope.close()
                 finally:
-                    if manager is not None:
-                        manager.close()
+                    self._close_private_resource_manager(manager)
+
+    def cancel_pending_io(self) -> None:
+        """Abort a blocked USBTMC transfer without waiting for the read lock."""
+        scope = self.scope
+        if scope is not None:
+            try:
+                scope.clear()
+            except Exception:
+                # The transfer may already have completed or the cable may be gone.
+                pass
 
     def _require_scope(self):
         if self.scope is None:

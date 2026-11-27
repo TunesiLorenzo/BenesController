@@ -423,9 +423,9 @@ class BenesVoltageController:
 
     def disconnect(self) -> None:
         if self.board is not None:
-            self.board.close()
-            self.board = None
+            board, self.board = self.board, None
             self.applied_voltages.clear()
+            board.close()
 
     def apply_calibrated_states(self, states: dict[str, bool]) -> None:
         """Send calibrated cross/straight voltages where they have been defined."""

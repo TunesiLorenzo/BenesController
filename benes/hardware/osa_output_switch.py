@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from benes.paths import app_dir
+from benes.hardware.visa_resources import remember_default_resource_manager
 
 OUTPUTS = tuple(range(1, 7))
 JDSU_CHANNELS = tuple(range(1, 17))
@@ -152,13 +153,16 @@ class OSAOutputSwitch:
         self.routed_output = None
         factory = self._resource_manager_factory or self._load_resource_manager_factory()
         manager = factory()
+        if self._resource_manager_factory is None:
+            remember_default_resource_manager(manager)
         try:
             instrument = manager.open_resource(self.settings["resource"])
             instrument.timeout = 2000
             instrument.write_termination = "\r\n"
             instrument.read_termination = "\r\n"
         except Exception:
-            manager.close()
+            if self._resource_manager_factory is not None:
+                manager.close()
             raise
         self.manager, self.instrument = manager, instrument
 
@@ -174,10 +178,13 @@ class OSAOutputSwitch:
     def list_resources(self) -> tuple[str, ...]:
         factory = self._resource_manager_factory or self._load_resource_manager_factory()
         manager = factory()
+        if self._resource_manager_factory is None:
+            remember_default_resource_manager(manager)
         try:
             return tuple(manager.list_resources())
         finally:
-            manager.close()
+            if self._resource_manager_factory is not None:
+                manager.close()
 
     def disconnect(self) -> None:
         with self._lock:
@@ -186,7 +193,7 @@ class OSAOutputSwitch:
                     self.instrument.close()
             finally:
                 try:
-                    if self.manager is not None:
+                    if self.manager is not None and self._resource_manager_factory is not None:
                         self.manager.close()
                 finally:
                     self.instrument = self.manager = None
