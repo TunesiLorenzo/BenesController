@@ -20,38 +20,46 @@ python thermal_simulator.py
 # or: python -m benes.thermal
 ```
 
-Load a GDSII file and choose its top cell. The default **Lumped resistor
-network** mode lets you connect arbitrary resistors between named terminals.
-One named element is the heater: pick its GDS polygon to use the polygon's
-rectangular bounds, or enter its centre, length, and width manually. Only this
-rectangle is spatially meshed, and only its lumped `I^2 R` power enters the 2D
-thermal model; external resistor losses remain outside the thermal domain. The
-mesh bounds are the heater rectangle plus the selected margin. The original
-**Distributed GDS sheet** electrical mode remains available for layouts that
-need spatial voltage and current density.
+The GDS describes only the thermal problem; the drive electronics are a lumped
+circuit that you draw on top of it.
 
-Enter a rectangular voltage pulse and run the simulation.
-The electrical view shows circuit node voltages, branch currents/powers, and the
-heater Joule-power map; the temperature view provides a time slider and the
-maximum-temperature transient. Results can be exported as a compressed NumPy
-(`.npz`) archive.
+1. **Layer roles.** Load a GDSII file and give each layer a role and material:
+   *Heater* (meshed electrically between its contacts; set its sheet
+   resistance), *Routing* (thermal-only metal whose overlap with a heater end is
+   that heater's contact), *Passive* (thermal-only film, e.g. Si waveguides),
+   *Trench* (replaces the stack, e.g. air in an isolation trench) or *Ignore*.
+   Every enabled layer adds its film to a background film (SiO2 by default).
+2. **Heaters.** Click a heater's contact A, then contact B. Only that heater
+   metal is meshed, on its own fine grid snapped to the heater edges, to get its
+   resistance and where its Joule heat goes. Its circuit nodes are `name:A` and
+   `name:B`.
+3. **Circuit.** Place virtual pads by clicking: *Drive* pads are voltage
+   channels, *Ground* pads are 0 V and *Node* pads are junctions. Add a resistor
+   by clicking two nodes (pads or heater contacts). Routing, pads and shared
+   returns are all lumped; their own heat is not put into the thermal model.
+4. **Waveforms.** Each drive pad has its own waveform: off, constant, step,
+   square wave (low/high, period, duty, delay) or an open-loop temperature
+   target. A target sets the channel voltage at t = 0 so that, in steady state
+   with every other channel at its t = 0 value and including thermal and
+   shared-ground crosstalk, the controlled heater reaches the target; the
+   voltage is then held.
+5. **Thermal boundary.** Draw the thermal mesh boundary with two clicks. It may
+   extend beyond the GDS; the background film fills it. Without a boundary the
+   mesh covers the heaters and selected MZI probes plus a margin.
 
-The **MZI arm temperature probes** table contains the twelve MZIs mapped from
-the Beneš GDS. Select any combination before running. In lumped mode, the
-cropped thermal domain automatically expands from the heater to contain both
-complete arms of every selected MZI. The temperature view provides heatmap
-playback, the absolute spatial-mean temperature of each hot and cold arm, and
-the differential trace `hot − cold`. These traces are also included in the
-exported archive as `arm_hot_temperature_c`, `arm_cold_temperature_c`, and
-`arm_differential_temperature_c`.
+Run the transient (optionally starting from the steady state of the t = 0
+drive). The Temperature tab plays back the map and shows each heater's
+Joule-weighted mean temperature, the hot − cold arm temperature of the selected
+MZI probes and the channel voltages; the Electrical tab shows heater power,
+channel currents and the full circuit state at the slider time. Setups save to
+JSON, and results export to a compressed NumPy (`.npz`) archive.
 
-This is a two-dimensional sheet approximation: each raster cell uses the
-assigned film thickness for electrical sheet conductance, lateral thermal
-conductance, and heat capacity. The global substrate heat-transfer coefficient
-models vertical heat loss. Material properties are constant during a run and
-the electrical solution feeds Joule heat into the transient thermal solution.
-It is intended for fast layout exploration rather than sign-off-quality 3D
-multiphysics analysis.
+This is a two-dimensional sheet model: lateral conduction runs only through the
+films, and the substrate heat-transfer coefficient `h` models the vertical loss
+(about k/t of the oxide under the heater). With a realistic `h` the lateral
+spread is only a few micrometres, so calibrate `h` against a measured heater
+response before trusting crosstalk between MZIs. It is intended for fast layout
+exploration, not sign-off 3D multiphysics.
 
 ## Development checks
 

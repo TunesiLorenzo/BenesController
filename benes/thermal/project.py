@@ -1,0 +1,111 @@
+"""Simulator setups: JSON save and load."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from benes.thermal.model import (
+    DEFAULT_ROLE_MATERIAL,
+    MATERIAL_PRESETS,
+    Heater,
+    LayerKey,
+    LayerSetting,
+    Material,
+    Pad,
+    Resistor,
+)
+
+DEFAULT_SETTINGS = {
+    "thermal_grid_um": 2.0,
+    "margin_um": 20.0,
+    "electrical_grid_um": "auto",
+    "contact_um": 3.0,
+    "total_us": 2000.0,
+    "step_us": 5.0,
+    "ambient_c": 20.0,
+    "substrate_h": 7e5,
+    "frames": 101,
+    "start_steady": False,
+    "domain": None,
+}
+
+
+def key_text(key: LayerKey) -> str:
+    return f"{key[0]}/{key[1]}"
+
+
+def parse_key(text: str) -> LayerKey:
+    layer, datatype = str(text).split("/")
+    return int(layer), int(datatype)
+
+
+def default_setting(role: str, base: Material | None = None) -> LayerSetting:
+    if role == "Ignore":
+        return LayerSetting("Ignore", None)
+    return LayerSetting(role, base or MATERIAL_PRESETS[DEFAULT_ROLE_MATERIAL[role]])
+
+
+@dataclass
+class Project:
+    gds_path: str = ""
+    cell: str = ""
+    layers: dict[LayerKey, LayerSetting] = field(default_factory=dict)
+    background: Material = MATERIAL_PRESETS["Silicon dioxide"]
+    heaters: list[Heater] = field(default_factory=list)
+    pads: list[Pad] = field(default_factory=list)
+    resistors: list[Resistor] = field(default_factory=list)
+    settings: dict = field(default_factory=lambda: dict(DEFAULT_SETTINGS))
+    probes: list[str] = field(default_factory=list)
+
+    def node_names(self) -> list[str]:
+        nodes = [pad.name for pad in self.pads]
+        for heater in self.heaters:
+            nodes.extend((heater.node_a, heater.node_b))
+        return nodes
+
+    def node_position(self, node: str) -> tuple[float, float] | None:
+        for pad in self.pads:
+            if pad.name == node:
+                return pad.x, pad.y
+        for heater in self.heaters:
+            if node == heater.node_a:
+                return heater.point_a
+            if node == heater.node_b:
+                return heater.point_b
+        return None
+
+    def to_json(self) -> str:
+        data = {
+            "format": "benes.thermal.setup", "version": 1,
+            "gds_path": self.gds_path, "cell": self.cell,
+            "layers": {key_text(k): {"role": s.role, "material": None if s.material is None else s.material.to_dict()}
+                       for k, s in self.layers.items()},
+            "background": self.background.to_dict(),
+            "heaters": [h.to_dict() for h in self.heaters],
+            "pads": [p.to_dict() for p in self.pads],
+            "resistors": [r.to_dict() for r in self.resistors],
+            "settings": self.settings,
+            "probes": list(self.probes),
+        }
+        return json.dumps(data, indent=2)
+
+    @classmethod
+    def from_json(cls, text: str) -> "Project":
+        data = json.loads(text)
+        if data.get("format") != "benes.thermal.setup":
+            raise ValueError("This is not a thermal simulator setup file")
+        layers = {}
+        for key, value in data.get("layers", {}).items():
+            material = value.get("material")
+            layers[parse_key(key)] = LayerSetting(value["role"], None if material is None else Material.from_dict(material))
+        settings = dict(DEFAULT_SETTINGS)
+        settings.update(data.get("settings", {}))
+        return cls(
+            str(data.get("gds_path", "")), str(data.get("cell", "")), layers,
+            Material.from_dict(data["background"]) if data.get("background") else MATERIAL_PRESETS["Silicon dioxide"],
+            [Heater.from_dict(h) for h in data.get("heaters", [])],
+            [Pad.from_dict(p) for p in data.get("pads", [])],
+            [Resistor.from_dict(r) for r in data.get("resistors", [])],
+            settings, list(data.get("probes", [])),
+        )

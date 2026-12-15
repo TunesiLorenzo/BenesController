@@ -1,21 +1,41 @@
-"""Numerical core for the standalone 2D GDS electro-thermal simulator.
+"""Numerical core of the GDS 2D electro-thermal simulator.
 
-The model is deliberately a 2D sheet approximation.  GDS polygons are
-rasterised onto a regular grid.  Electrical conductivity and film thickness
-produce sheet conductance, while thermal conductivity, density and heat
-capacity produce lateral thermal conductance and areal heat capacity.
+The GDS describes only the thermal problem.  Every enabled layer adds its film
+(thermal conductivity x thickness, heat capacity x thickness) to a 2D sheet on
+top of a background film; trench layers replace the stack.  A substrate
+heat-transfer coefficient models the vertical heat loss.
+
+Electrically, each heater is the heater-layer metal between two contact
+regions.  Only that metal is meshed, to get the heater resistance and where its
+Joule heat is deposited.  Everything else (pads, routing, shared grounds) is a
+lumped resistor network drawn on top of the layout.  Drive pads are voltage
+channels with their own waveforms; ground pads are 0 V.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
 LayerKey = tuple[int, int]
+Point = tuple[float, float]
 
+ROLES = ("Ignore", "Heater", "Routing", "Passive", "Trench")
+ROLE_HELP = {
+    "Ignore": "not part of the model",
+    "Heater": "heater film: thermal, and meshed electrically between its contacts",
+    "Routing": "thermal-only metal; where it overlaps a heater end it is the contact",
+    "Passive": "thermal-only film, e.g. silicon waveguides",
+    "Trench": "replaces the whole stack inside it, e.g. an etched isolation trench",
+}
+
+
+# ---------------------------------------------------------------------------
+# Materials
+# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class Material:
@@ -29,35 +49,92 @@ class Material:
     thickness_um: float
 
     def validate(self) -> None:
-        values = (
-            self.electrical_conductivity,
-            self.thermal_conductivity,
-            self.density,
-            self.heat_capacity,
-            self.thickness_um,
-        )
+        values = (self.electrical_conductivity, self.thermal_conductivity, self.density,
+                  self.heat_capacity, self.thickness_um)
         if not all(np.isfinite(values)):
             raise ValueError(f"{self.name}: material properties must be finite")
-        if self.electrical_conductivity < 0 or self.thermal_conductivity <= 0:
-            raise ValueError(f"{self.name}: conductivities must be non-negative/positive")
+        if self.electrical_conductivity < 0 or self.thermal_conductivity < 0:
+            raise ValueError(f"{self.name}: conductivities cannot be negative")
         if self.density <= 0 or self.heat_capacity <= 0 or self.thickness_um <= 0:
             raise ValueError(f"{self.name}: density, heat capacity and thickness must be positive")
+
+    @property
+    def sheet_resistance(self) -> float:
+        """Ohm per square, or infinity for an insulator."""
+        sheet = self.electrical_conductivity * self.thickness_um * 1e-6
+        return 1.0 / sheet if sheet > 0 else float("inf")
+
+    def with_sheet_resistance(self, ohm_per_square: float) -> "Material":
+        if not np.isfinite(ohm_per_square) or ohm_per_square <= 0:
+            raise ValueError("Sheet resistance must be positive")
+        sigma = 1.0 / (ohm_per_square * self.thickness_um * 1e-6)
+        return Material(self.name, sigma, self.thermal_conductivity, self.density,
+                        self.heat_capacity, self.thickness_um)
+
+    def to_dict(self) -> dict:
+        return dict(vars(self))
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "Material":
+        return cls(str(data["name"]), float(data["electrical_conductivity"]),
+                   float(data["thermal_conductivity"]), float(data["density"]),
+                   float(data["heat_capacity"]), float(data["thickness_um"]))
 
 
 MATERIAL_PRESETS: dict[str, Material] = {
     "Silicon": Material("Silicon", 1e-4, 130.0, 2329.0, 700.0, 0.22),
-    "Silicon dioxide": Material("Silicon dioxide", 1e-14, 1.4, 2200.0, 703.0, 2.0),
+    "Silicon dioxide": Material("Silicon dioxide", 0.0, 1.4, 2200.0, 703.0, 2.0),
     "Aluminum": Material("Aluminum", 3.5e7, 237.0, 2700.0, 897.0, 1.0),
     "Gold": Material("Gold", 4.1e7, 317.0, 19300.0, 129.0, 0.5),
-    "Titanium nitride": Material("Titanium nitride", 2.0e6, 20.0, 5400.0, 545.0, 0.1),
-    "Air": Material("Air", 1e-15, 0.026, 1.225, 1005.0, 10.0),
+    "Titanium nitride": Material("Titanium nitride", 2.0e6, 20.0, 5400.0, 545.0, 0.2),
+    "Air": Material("Air", 0.0, 0.026, 1.225, 1005.0, 2.0),
 }
 
+DEFAULT_ROLE_MATERIAL = {
+    "Heater": "Titanium nitride",
+    "Routing": "Aluminum",
+    "Passive": "Silicon",
+    "Trench": "Air",
+}
+
+
+@dataclass(frozen=True)
+class LayerSetting:
+    role: str = "Ignore"
+    material: Material | None = None
+
+    def validate(self, key: LayerKey) -> None:
+        if self.role not in ROLES:
+            raise ValueError(f"Layer {key[0]}/{key[1]}: unknown role {self.role!r}")
+        if self.role != "Ignore":
+            if self.material is None:
+                raise ValueError(f"Layer {key[0]}/{key[1]}: a {self.role} layer needs a material")
+            self.material.validate()
+        if self.role == "Heater" and self.material.electrical_conductivity <= 0:
+            raise ValueError(f"Layer {key[0]}/{key[1]}: a heater layer must be electrically conductive")
+
+
+# ---------------------------------------------------------------------------
+# Layout
+# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class LayerGeometry:
     key: LayerKey
     polygons: tuple[np.ndarray, ...]
+    bboxes: np.ndarray = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        if self.bboxes is None:
+            boxes = np.array([(p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max())
+                              for p in self.polygons], dtype=float).reshape(-1, 4)
+            object.__setattr__(self, "bboxes", boxes)
+
+    def indices_in(self, box: Sequence[float], pad: float = 0.0) -> np.ndarray:
+        x0, y0, x1, y1 = box
+        b = self.bboxes
+        return np.flatnonzero((b[:, 0] <= x1 + pad) & (b[:, 2] >= x0 - pad) &
+                              (b[:, 1] <= y1 + pad) & (b[:, 3] >= y0 - pad))
 
 
 @dataclass(frozen=True)
@@ -69,18 +146,24 @@ class LayoutGeometry:
 
     @property
     def bounds(self) -> tuple[float, float, float, float]:
-        polygons = [polygon for layer in self.layers for polygon in layer.polygons]
-        if not polygons:
+        boxes = np.vstack([layer.bboxes for layer in self.layers if len(layer.bboxes)])
+        if not len(boxes):
             raise ValueError("The selected cell has no polygons")
-        return (
-            min(float(p[:, 0].min()) for p in polygons),
-            min(float(p[:, 1].min()) for p in polygons),
-            max(float(p[:, 0].max()) for p in polygons),
-            max(float(p[:, 1].max()) for p in polygons),
-        )
+        return (float(boxes[:, 0].min()), float(boxes[:, 1].min()),
+                float(boxes[:, 2].max()), float(boxes[:, 3].max()))
 
     def layer(self, key: LayerKey) -> LayerGeometry:
-        return next(layer for layer in self.layers if layer.key == key)
+        for layer in self.layers:
+            if layer.key == key:
+                return layer
+        raise KeyError(f"Layer {key[0]}/{key[1]} is not in the layout")
+
+    def has_layer(self, key: LayerKey) -> bool:
+        return any(layer.key == key for layer in self.layers)
+
+    def um(self, value_um: float) -> float:
+        """Micrometres to GDS user units."""
+        return value_um * 1e-6 / self.unit_m
 
 
 def load_gds(path: str | Path, cell_name: str | None = None) -> tuple[LayoutGeometry, tuple[str, ...]]:
@@ -109,504 +192,651 @@ def load_gds(path: str | Path, cell_name: str | None = None) -> tuple[LayoutGeom
         points = np.asarray(polygon.points, dtype=float)
         if len(points) >= 3:
             grouped.setdefault((int(polygon.layer), int(polygon.datatype)), []).append(points)
-    layers = tuple(
-        LayerGeometry(key, tuple(polygons)) for key, polygons in sorted(grouped.items())
-    )
+    layers = tuple(LayerGeometry(key, tuple(polygons)) for key, polygons in sorted(grouped.items()))
     if not layers:
         raise ValueError(f"Cell {cell.name!r} contains no polygonal geometry")
     return LayoutGeometry(path, cell.name, float(library.unit), layers), names
 
 
-@dataclass
-class GridModel:
-    x: np.ndarray
-    y: np.ndarray
-    dx_m: float
-    dy_m: float
-    material_name: np.ndarray
-    sigma: np.ndarray
-    thermal_k: np.ndarray
-    density: np.ndarray
-    heat_capacity: np.ndarray
-    thickness_m: np.ndarray
-    polygon_masks: dict[tuple[LayerKey, int], np.ndarray]
-    polygon_points: dict[tuple[LayerKey, int], np.ndarray]
-
-    @property
-    def shape(self) -> tuple[int, int]:
-        return self.sigma.shape
-
-    @property
-    def extent(self) -> tuple[float, float, float, float]:
-        return (
-            float(self.x[0] - self.dx_m / self.coordinate_unit_m / 2),
-            float(self.x[-1] + self.dx_m / self.coordinate_unit_m / 2),
-            float(self.y[0] - self.dy_m / self.coordinate_unit_m / 2),
-            float(self.y[-1] + self.dy_m / self.coordinate_unit_m / 2),
-        )
-
-    @property
-    def coordinate_unit_m(self) -> float:
-        return self.dx_m / float(self.x[1] - self.x[0]) if len(self.x) > 1 else self.dy_m
-
-    def polygon_at(self, x: float, y: float, conductive_only: bool = True) -> tuple[LayerKey, int] | None:
-        ix = int(np.argmin(abs(self.x - x)))
-        iy = int(np.argmin(abs(self.y - y)))
-        candidates = []
-        for key, mask in self.polygon_masks.items():
-            if mask[iy, ix] and (not conductive_only or self.sigma[iy, ix] > 0):
-                points = self.polygon_points[key]
-                area = abs(np.dot(points[:, 0], np.roll(points[:, 1], 1)) -
-                           np.dot(points[:, 1], np.roll(points[:, 0], 1))) / 2
-                candidates.append((area, key))
-        return min(candidates)[1] if candidates else None
-
-    def contact_mask(self, x: float, y: float, diameter_um: float,
-                     conductivity_floor: float = 1e-12) -> np.ndarray:
-        """Circular electrical contact centred at a clicked GDS coordinate."""
-
-        if not np.isfinite(diameter_um) or diameter_um <= 0:
-            raise ValueError("Pad contact diameter must be positive")
-        unit = self.coordinate_unit_m
-        xx, yy = np.meshgrid(self.x, self.y)
-        radius_m = diameter_um * 0.5e-6
-        contact = ((xx - x) * unit) ** 2 + ((yy - y) * unit) ** 2 <= radius_m ** 2
-        contact &= self.sigma > conductivity_floor
-        if not contact.any():
-            raise ValueError("The contact area contains no conductive grid cells; use a finer grid or larger contact")
-        return contact
-
-
-def _points_in_polygon(x: np.ndarray, y: np.ndarray, polygon: np.ndarray) -> np.ndarray:
-    """Vectorised even-odd test for arrays of points."""
-
-    inside = np.zeros(np.broadcast(x, y).shape, dtype=bool)
-    px, py = polygon[:, 0], polygon[:, 1]
-    x, y = np.broadcast_arrays(x, y)
+def point_in_polygon(x: float, y: float, polygon: np.ndarray) -> bool:
+    inside = False
     j = len(polygon) - 1
     for i in range(len(polygon)):
-        crosses = (py[i] > y) != (py[j] > y)
-        x_cross = (px[j] - px[i]) * (y - py[i]) / (py[j] - py[i] + 1e-300) + px[i]
-        inside ^= crosses & (x < x_cross)
+        yi, yj = polygon[i, 1], polygon[j, 1]
+        if (yi > y) != (yj > y):
+            crossing = (polygon[j, 0] - polygon[i, 0]) * (y - yi) / (yj - yi) + polygon[i, 0]
+            if x < crossing:
+                inside = not inside
         j = i
     return inside
 
 
-def build_grid(
+# ---------------------------------------------------------------------------
+# Rasterisation on a uniform grid (cell-centre sampling, even-odd rule)
+# ---------------------------------------------------------------------------
+
+def _fill_polygon(mask: np.ndarray, polygon: np.ndarray, x0: float, y0: float, step: float) -> None:
+    """OR one polygon into ``mask``; cell (r, c) has centre (x0 + (c + .5) step, y0 + (r + .5) step)."""
+
+    ny, nx = mask.shape
+    px, py = polygon[:, 0], polygon[:, 1]
+    r_lo = max(0, int(np.ceil((py.min() - y0) / step - 0.5)))
+    r_hi = min(ny - 1, int(np.floor((py.max() - y0) / step - 0.5)))
+    c_lo = max(0, int(np.ceil((px.min() - x0) / step - 0.5)))
+    c_hi = min(nx - 1, int(np.floor((px.max() - x0) / step - 0.5)))
+    if r_hi < r_lo or c_hi < c_lo:
+        return
+    xa, ya = px, py
+    xb, yb = np.roll(px, -1), np.roll(py, -1)
+    dy = np.where(yb == ya, 1.0, yb - ya)
+    width = c_hi - c_lo + 1
+    chunk = max(1, 2_000_000 // max(1, len(polygon)))
+    for r0 in range(r_lo, r_hi + 1, chunk):
+        r1 = min(r0 + chunk, r_hi + 1)
+        rows = (y0 + (np.arange(r0, r1) + 0.5) * step)[:, None]
+        cross = (ya <= rows) != (yb <= rows)
+        if not cross.any():
+            continue
+        xi = np.where(cross, xa + (rows - ya) / dy * (xb - xa), np.inf)
+        xi.sort(axis=1)
+        count = int(cross.sum(axis=1).max())
+        xi = xi[:, :count - count % 2]
+        starts, ends = xi[:, 0::2], xi[:, 1::2]
+        valid = np.isfinite(ends)
+        if not valid.any():
+            continue
+        rr = np.broadcast_to(np.arange(r1 - r0)[:, None], ends.shape)[valid]
+        c0 = np.clip(np.ceil((starts[valid] - x0) / step - 0.5).astype(np.int64) - c_lo, 0, width)
+        c1 = np.clip(np.ceil((ends[valid] - x0) / step - 0.5).astype(np.int64) - c_lo, 0, width)
+        diff = np.zeros((r1 - r0, width + 1), dtype=np.int32)
+        np.add.at(diff, (rr, c0), 1)
+        np.add.at(diff, (rr, c1), -1)
+        mask[r0:r1, c_lo:c_hi + 1] |= np.cumsum(diff, axis=1)[:, :width] > 0
+
+
+def rasterize_layer(layer: LayerGeometry, origin: Point, step: float, shape: tuple[int, int],
+                    supersample: int = 1) -> np.ndarray:
+    """Coverage fraction (supersample > 1) or boolean mask (supersample == 1) of one layer."""
+
+    ny, nx = shape
+    s = max(1, int(supersample))
+    x0, y0 = origin
+    box = (x0, y0, x0 + nx * step, y0 + ny * step)
+    fine = np.zeros((ny * s, nx * s), dtype=bool)
+    for index in layer.indices_in(box):
+        _fill_polygon(fine, layer.polygons[index], x0, y0, step / s)
+    if s == 1:
+        return fine
+    return fine.reshape(ny, s, nx, s).mean(axis=(1, 3))
+
+
+# ---------------------------------------------------------------------------
+# Thermal grid
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ThermalGrid:
+    x: np.ndarray            # cell centres, GDS units
+    y: np.ndarray
+    step: float              # GDS units
+    unit_m: float
+    sheet_conductance: np.ndarray   # sum of k * t per cell [W/K]
+    areal_capacity: np.ndarray      # sum of rho * cp * t per cell [J/(m^2 K)]
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.sheet_conductance.shape
+
+    @property
+    def step_m(self) -> float:
+        return self.step * self.unit_m
+
+    @property
+    def origin(self) -> Point:
+        return float(self.x[0] - self.step / 2), float(self.y[0] - self.step / 2)
+
+    @property
+    def extent(self) -> tuple[float, float, float, float]:
+        x0, y0 = self.origin
+        return (x0, x0 + len(self.x) * self.step, y0, y0 + len(self.y) * self.step)
+
+    def cell_index(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        x0, y0 = self.origin
+        return (np.floor((np.asarray(y) - y0) / self.step).astype(np.int64),
+                np.floor((np.asarray(x) - x0) / self.step).astype(np.int64))
+
+
+def build_thermal_grid(
     layout: LayoutGeometry,
-    assignments: Mapping[LayerKey, Material | None],
+    layers: Mapping[LayerKey, LayerSetting],
+    background: Material,
+    bounds: Sequence[float],
     grid_um: float,
-    background: Material | None = None,
-    margin_um: float = 0.0,
-    max_cells: int = 250_000,
-) -> GridModel:
-    """Rasterise enabled GDS layers and material properties onto a regular grid."""
+    supersample: int = 4,
+    max_cells: int = 600_000,
+) -> ThermalGrid:
+    """Rasterise the enabled layers as area-weighted films on a uniform grid."""
 
     if not np.isfinite(grid_um) or grid_um <= 0:
-        raise ValueError("Grid size must be positive")
-    if margin_um < 0:
-        raise ValueError("Grid margin cannot be negative")
-    enabled = {key: material for key, material in assignments.items() if material is not None}
-    if not enabled:
-        raise ValueError("Enable at least one GDS layer")
-    for material in enabled.values():
-        material.validate()
-    if background is not None:
-        background.validate()
-
-    # Convert the requested micrometre resolution into the GDS user coordinate.
-    step = grid_um * 1e-6 / layout.unit_m
-    margin = margin_um * 1e-6 / layout.unit_m
-    x0, y0, x1, y1 = layout.bounds
-    x0, y0, x1, y1 = x0 - margin, y0 - margin, x1 + margin, y1 + margin
+        raise ValueError("Thermal grid size must be positive")
+    background.validate()
+    for key, setting in layers.items():
+        setting.validate(key)
+    step = layout.um(grid_um)
+    x0, y0, x1, y1 = map(float, bounds)
+    if not (x1 > x0 and y1 > y0):
+        raise ValueError("The thermal domain is empty")
     nx = max(2, int(np.ceil((x1 - x0) / step)))
     ny = max(2, int(np.ceil((y1 - y0) / step)))
     if nx * ny > max_cells:
         suggested = grid_um * np.sqrt(nx * ny / max_cells)
-        raise ValueError(f"Grid has {nx * ny:,} cells; use a grid size of at least {suggested:.3g} um")
-    x = x0 + (np.arange(nx) + 0.5) * (x1 - x0) / nx
-    y = y0 + (np.arange(ny) + 0.5) * (y1 - y0) / ny
-    xx, yy = np.meshgrid(x, y)
-
-    base = background or MATERIAL_PRESETS["Silicon dioxide"]
-    material_name = np.full((ny, nx), base.name, dtype=object)
-    sigma = np.full((ny, nx), base.electrical_conductivity, dtype=float)
-    thermal_k = np.full((ny, nx), base.thermal_conductivity, dtype=float)
-    density = np.full((ny, nx), base.density, dtype=float)
-    heat_capacity = np.full((ny, nx), base.heat_capacity, dtype=float)
-    thickness_m = np.full((ny, nx), base.thickness_um * 1e-6, dtype=float)
-    polygon_masks: dict[tuple[LayerKey, int], np.ndarray] = {}
-    polygon_points: dict[tuple[LayerKey, int], np.ndarray] = {}
-
-    # Later/higher layers overwrite earlier ones in overlapping pixels.
-    for layer in layout.layers:
-        material = enabled.get(layer.key)
-        for index, polygon in enumerate(layer.polygons):
-            px0, py0 = polygon.min(axis=0)
-            px1, py1 = polygon.max(axis=0)
-            bounds = (xx >= px0) & (xx <= px1) & (yy >= py0) & (yy <= py1)
-            mask = np.zeros((ny, nx), dtype=bool)
-            if np.any(bounds):
-                mask[bounds] = _points_in_polygon(xx[bounds], yy[bounds], polygon)
-            key = (layer.key, index)
-            polygon_masks[key] = mask
-            polygon_points[key] = polygon
-            if material is None or not np.any(mask):
-                continue
-            material_name[mask] = material.name
-            sigma[mask] = material.electrical_conductivity
-            thermal_k[mask] = material.thermal_conductivity
-            density[mask] = material.density
-            heat_capacity[mask] = material.heat_capacity
-            thickness_m[mask] = material.thickness_um * 1e-6
-
-    return GridModel(
-        x=x,
-        y=y,
-        dx_m=(x1 - x0) * layout.unit_m / nx,
-        dy_m=(y1 - y0) * layout.unit_m / ny,
-        material_name=material_name,
-        sigma=sigma,
-        thermal_k=thermal_k,
-        density=density,
-        heat_capacity=heat_capacity,
-        thickness_m=thickness_m,
-        polygon_masks=polygon_masks,
-        polygon_points=polygon_points,
-    )
+        raise ValueError(f"The thermal grid would have {nx * ny:,} cells; use a grid of at least "
+                         f"{suggested:.3g} um or deselect distant MZI probes")
+    k_sheet = np.full((ny, nx), background.thermal_conductivity * background.thickness_um * 1e-6)
+    capacity = np.full((ny, nx), background.density * background.heat_capacity * background.thickness_um * 1e-6)
+    trenches = []
+    for key, setting in layers.items():
+        if setting.role == "Ignore" or not layout.has_layer(key):
+            continue
+        coverage = rasterize_layer(layout.layer(key), (x0, y0), step, (ny, nx), supersample)
+        material = setting.material
+        t = material.thickness_um * 1e-6
+        if setting.role == "Trench":
+            trenches.append((coverage, material))
+            continue
+        k_sheet += coverage * material.thermal_conductivity * t
+        capacity += coverage * material.density * material.heat_capacity * t
+    for coverage, material in trenches:
+        t = material.thickness_um * 1e-6
+        k_sheet = (1 - coverage) * k_sheet + coverage * material.thermal_conductivity * t
+        capacity = (1 - coverage) * capacity + coverage * material.density * material.heat_capacity * t
+    x = x0 + (np.arange(nx) + 0.5) * step
+    y = y0 + (np.arange(ny) + 0.5) * step
+    return ThermalGrid(x, y, step, layout.unit_m, k_sheet, capacity)
 
 
 def _harmonic(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return np.divide(2 * a * b, a + b, out=np.zeros_like(a), where=(a + b) > 0)
+    return np.divide(2 * a * b, a + b, out=np.zeros_like(a, dtype=float), where=(a + b) > 0)
 
 
-def _reachable(mask: np.ndarray, seeds: np.ndarray) -> np.ndarray:
-    """Four-connected flood fill, implemented without another dependency."""
+def _laplacian(conductance_x: np.ndarray, conductance_y: np.ndarray, shape: tuple[int, int]):
+    """Sparse graph Laplacian of a 4-connected grid from face conductances."""
 
-    from collections import deque
+    import scipy.sparse as sp
 
-    reached = np.zeros_like(mask, dtype=bool)
-    queue = deque(map(tuple, np.argwhere(mask & seeds)))
-    for point in queue:
-        reached[point] = True
-    ny, nx = mask.shape
-    while queue:
-        i, j = queue.popleft()
-        for ii, jj in ((i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)):
-            if 0 <= ii < ny and 0 <= jj < nx and mask[ii, jj] and not reached[ii, jj]:
-                reached[ii, jj] = True
-                queue.append((ii, jj))
-    return reached
+    ny, nx = shape
+    index = np.arange(ny * nx).reshape(shape)
+    a = np.concatenate((index[:, :-1].ravel(), index[:-1, :].ravel()))
+    b = np.concatenate((index[:, 1:].ravel(), index[1:, :].ravel()))
+    g = np.concatenate((conductance_x.ravel(), conductance_y.ravel()))
+    keep = g > 0
+    a, b, g = a[keep], b[keep], g[keep]
+    rows = np.concatenate((a, b, a, b))
+    cols = np.concatenate((b, a, a, b))
+    data = np.concatenate((-g, -g, g, g))
+    return sp.csr_matrix((data, (rows, cols)), shape=(ny * nx, ny * nx))
+
+
+# ---------------------------------------------------------------------------
+# Heaters: the only electrically meshed part
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Heater:
+    """A heater between two clicked contacts; its circuit nodes are ``name:A`` and ``name:B``."""
+
+    name: str
+    point_a: Point
+    point_b: Point
+
+    @property
+    def node_a(self) -> str:
+        return f"{self.name}:A"
+
+    @property
+    def node_b(self) -> str:
+        return f"{self.name}:B"
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "point_a": list(self.point_a), "point_b": list(self.point_b)}
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "Heater":
+        return cls(str(data["name"]), tuple(map(float, data["point_a"])), tuple(map(float, data["point_b"])))
 
 
 @dataclass
-class ElectricalResult:
-    potential_v: np.ndarray
-    power_w: np.ndarray
-    current_a: float
+class HeaterSolution:
+    heater: Heater
     resistance_ohm: float
-    voltage_v: float
-    circuit: "LumpedCircuitResult | None" = None
+    x: np.ndarray                 # fine cell centres, GDS units
+    y: np.ndarray
+    step: float
+    power_fraction: np.ndarray    # Joule heat distribution, sums to 1
+    potential: np.ndarray         # V with 1 V across the heater (A = 1, B = 0), NaN off the heater
+    contact_a: np.ndarray
+    contact_b: np.ndarray
 
     @property
-    def total_power_w(self) -> float:
-        return float(self.power_w.sum())
+    def bounds(self) -> tuple[float, float, float, float]:
+        rows, cols = np.nonzero(self.power_fraction > 0)
+        half = self.step / 2
+        return (float(self.x[cols.min()] - half), float(self.y[rows.min()] - half),
+                float(self.x[cols.max()] + half), float(self.y[rows.max()] + half))
+
+
+def _sheet_solve(sheet: np.ndarray, source: np.ndarray, ground: np.ndarray):
+    """Potential (source 1 V, ground 0 V), cell Joule power and current on square cells."""
+
+    import scipy.ndimage as ndi
+    import scipy.sparse.linalg as spla
+
+    conductive = sheet > 0
+    labels, _ = ndi.label(conductive)
+    connected = np.intersect1d(np.unique(labels[source & conductive]), np.unique(labels[ground & conductive]))
+    connected = connected[connected > 0]
+    if not connected.size:
+        raise ValueError("The two heater contacts are not joined by heater metal")
+    active = np.isin(labels, connected)
+    gx = _harmonic(sheet[:, :-1], sheet[:, 1:]) * (active[:, :-1] & active[:, 1:])
+    gy = _harmonic(sheet[:-1, :], sheet[1:, :]) * (active[:-1, :] & active[1:, :])
+    laplacian = _laplacian(gx, gy, sheet.shape)
+    flat_active = active.ravel()
+    fixed = (source | ground).ravel() & flat_active
+    unknown = np.flatnonzero(flat_active & ~fixed)
+    fixed_index = np.flatnonzero(fixed)
+    potential = np.zeros(sheet.size)
+    potential[source.ravel() & flat_active] = 1.0
+    if unknown.size:
+        lu = laplacian[unknown][:, unknown].tocsc()
+        rhs = -(laplacian[unknown][:, fixed_index] @ potential[fixed_index])
+        potential[unknown] = spla.spsolve(lu, rhs)
+    current = float((laplacian @ potential)[source.ravel() & flat_active].sum())
+    if not np.isfinite(current) or current <= 0:
+        raise ValueError("The heater carries no current between its contacts")
+    v = potential.reshape(sheet.shape)
+    power = np.zeros(sheet.shape)
+    for g, (sa, sb) in ((gx, ((slice(None), slice(None, -1)), (slice(None), slice(1, None)))),
+                        (gy, ((slice(None, -1), slice(None)), (slice(1, None), slice(None))))):
+        loss = g * (v[sa] - v[sb]) ** 2
+        power[sa] += loss / 2
+        power[sb] += loss / 2
+    v = np.where(active, v, np.nan)
+    return v, power, current
+
+
+def _seed_polygons(layout: LayoutGeometry, keys: Iterable[LayerKey], point: Point, radius: float):
+    found = []
+    for key in keys:
+        layer = layout.layer(key)
+        for index in layer.indices_in((point[0], point[1], point[0], point[1]), pad=radius):
+            polygon = layer.polygons[index]
+            if point_in_polygon(point[0], point[1], polygon) or radius > 0 and np.min(
+                    np.hypot(polygon[:, 0] - point[0], polygon[:, 1] - point[1])) <= radius:
+                found.append((key, int(index)))
+    if not found:
+        # A click just outside a thin heater still counts if its bounding box is within reach.
+        for key in keys:
+            layer = layout.layer(key)
+            found.extend((key, int(index)) for index in layer.indices_in(
+                (point[0], point[1], point[0], point[1]), pad=radius))
+    return found
+
+
+def extract_heater(
+    layout: LayoutGeometry,
+    heater: Heater,
+    layers: Mapping[LayerKey, LayerSetting],
+    grid_um: float | None = None,
+    contact_um: float = 3.0,
+    max_cells: int = 400_000,
+) -> HeaterSolution:
+    """Solve one heater's resistance and Joule-heat distribution on its own fine grid.
+
+    A contact is the heater/routing overlap region under the click when a Routing
+    layer covers it there; otherwise it is the heater metal within ``contact_um``
+    of the click.
+    """
+
+    import scipy.ndimage as ndi
+
+    heater_keys = [key for key, s in layers.items() if s.role == "Heater" and layout.has_layer(key)]
+    routing_keys = [key for key, s in layers.items() if s.role == "Routing" and layout.has_layer(key)]
+    if not heater_keys:
+        raise ValueError("Give at least one GDS layer the Heater role")
+    for key in heater_keys:
+        layers[key].validate(key)
+    if not np.isfinite(contact_um) or contact_um <= 0:
+        raise ValueError("Contact diameter must be positive")
+    radius = layout.um(contact_um) / 2
+    seeds = []
+    for label, point in (("A", heater.point_a), ("B", heater.point_b)):
+        found = _seed_polygons(layout, heater_keys, point, radius)
+        if not found:
+            raise ValueError(f"{heater.name}: contact {label} is not on a heater-layer polygon")
+        seeds.extend(found)
+    chosen = set(seeds)
+    box = np.array([np.inf, np.inf, -np.inf, -np.inf])
+
+    def grow(item):
+        key, index = item
+        b = layout.layer(key).bboxes[index]
+        box[:2] = np.minimum(box[:2], b[:2])
+        box[2:] = np.maximum(box[2:], b[2:])
+
+    for item in chosen:
+        grow(item)
+    # Pull in heater polygons that touch the region (meanders drawn as several polygons).
+    for _ in range(50):
+        added = False
+        for key in heater_keys:
+            for index in layout.layer(key).indices_in(box):
+                if (key, int(index)) not in chosen:
+                    chosen.add((key, int(index)))
+                    grow((key, int(index)))
+                    added = True
+        if not added:
+            break
+
+    polygons = [layout.layer(key).polygons[index] for key, index in chosen]
+    area = sum(abs(np.dot(p[:, 0], np.roll(p[:, 1], 1)) - np.dot(p[:, 1], np.roll(p[:, 0], 1))) / 2
+               for p in polygons)
+    perimeter = sum(np.hypot(*(np.roll(p, -1, axis=0) - p).T).sum() for p in polygons)
+    width = 2 * area / perimeter if perimeter else (box[3] - box[1])
+    # Snap to the narrow side of the first seed polygon, so a Manhattan heater is an
+    # exact whole number of cells wide and its edges fall on cell boundaries.
+    seed_box = layout.layer(seeds[0][0]).bboxes[seeds[0][1]]
+    narrow = min(seed_box[2] - seed_box[0], seed_box[3] - seed_box[1])
+    if grid_um is None:
+        step = narrow / 8 if 0.5 * width <= narrow <= 2 * width else width / 8
+    else:
+        if not np.isfinite(grid_um) or grid_um <= 0:
+            raise ValueError("Electrical grid size must be positive")
+        step = layout.um(grid_um)
+    pad = max(radius, 2 * step)
+    span_x, span_y = box[2] - box[0] + 2 * pad, box[3] - box[1] + 2 * pad
+    if span_x * span_y / step ** 2 > max_cells:
+        step = np.sqrt(span_x * span_y / max_cells)
+    cells_pad = int(np.ceil(pad / step))
+    x0 = seed_box[0] - step * (cells_pad + int(np.ceil((seed_box[0] - box[0]) / step)))
+    y0 = seed_box[1] - step * (cells_pad + int(np.ceil((seed_box[1] - box[1]) / step)))
+    nx = int(np.ceil((box[2] + pad - x0) / step))
+    ny = int(np.ceil((box[3] + pad - y0) / step))
+    sheet = np.zeros((ny, nx))
+    for key in heater_keys:
+        setting = layers[key]
+        mask = rasterize_layer(layout.layer(key), (x0, y0), step, (ny, nx))
+        sheet += mask * setting.material.electrical_conductivity * setting.material.thickness_um * 1e-6
+    routing = np.zeros((ny, nx), dtype=bool)
+    for key in routing_keys:
+        routing |= rasterize_layer(layout.layer(key), (x0, y0), step, (ny, nx))
+    x = x0 + (np.arange(nx) + 0.5) * step
+    y = y0 + (np.arange(ny) + 0.5) * step
+    xx, yy = np.meshgrid(x, y)
+    metal = sheet > 0
+    overlap_labels, _ = ndi.label(metal & routing)
+
+    def contact(point, label):
+        near = metal & (np.hypot(xx - point[0], yy - point[1]) <= max(radius, step))
+        if not near.any():
+            raise ValueError(f"{heater.name}: contact {label} does not touch heater metal; "
+                             "click closer or increase the contact diameter")
+        ids = np.unique(overlap_labels[near])
+        ids = ids[ids > 0]
+        return np.isin(overlap_labels, ids) if ids.size else near
+
+    contact_a = contact(heater.point_a, "A")
+    contact_b = contact(heater.point_b, "B")
+    if np.any(contact_a & contact_b):
+        raise ValueError(f"{heater.name}: contacts A and B overlap")
+    potential, power, current = _sheet_solve(sheet, contact_a, contact_b)
+    return HeaterSolution(heater, 1.0 / current, x, y, step, power / power.sum(), potential,
+                          contact_a, contact_b)
+
+
+# ---------------------------------------------------------------------------
+# Lumped circuit drawn on the layout
+# ---------------------------------------------------------------------------
+
+PAD_KINDS = ("Drive", "Ground", "Node")
 
 
 @dataclass(frozen=True)
-class CircuitResistor:
-    """One resistor between two named circuit terminals."""
+class Waveform:
+    """Drive of one channel.
 
+    kind: ``off``, ``constant`` (value V), ``step`` (value V before, high V from delay),
+    ``square`` (low/high V, period, duty, delay) or ``temperature`` (open-loop target in C).
+    """
+
+    kind: str = "off"
+    value: float = 0.0
+    high: float = 0.0
+    period_s: float = 1e-3
+    duty: float = 0.5
+    delay_s: float = 0.0
+
+    KINDS = ("off", "constant", "step", "square", "temperature")
+
+    def validate(self, name: str) -> None:
+        if self.kind not in self.KINDS:
+            raise ValueError(f"{name}: unknown waveform {self.kind!r}")
+        values = (self.value, self.high, self.period_s, self.duty, self.delay_s)
+        if not all(np.isfinite(values)):
+            raise ValueError(f"{name}: waveform values must be finite")
+        if self.kind == "square" and (self.period_s <= 0 or not 0 < self.duty < 1):
+            raise ValueError(f"{name}: a square wave needs a positive period and 0 < duty < 1")
+        if self.delay_s < 0:
+            raise ValueError(f"{name}: the delay cannot be negative")
+
+    def voltage(self, t: np.ndarray | float) -> np.ndarray:
+        """Voltage at time t; ``temperature`` waveforms are resolved by the simulation."""
+        t = np.asarray(t, dtype=float)
+        if self.kind == "constant":
+            return np.full(t.shape, self.value)
+        if self.kind == "step":
+            return np.where(t >= self.delay_s, self.high, self.value)
+        if self.kind == "square":
+            phase = np.mod(t - self.delay_s, self.period_s)
+            on = (t >= self.delay_s) & (phase < self.duty * self.period_s)
+            return np.where(on, self.high, self.value)
+        return np.zeros(t.shape)
+
+    def edges(self, until_s: float) -> list[float]:
+        if self.kind == "step":
+            return [self.delay_s]
+        if self.kind == "square":
+            starts = np.arange(self.delay_s, until_s, self.period_s)
+            if len(starts) > 10_000:
+                return []
+            return sorted(np.concatenate((starts, starts + self.duty * self.period_s)).tolist())
+        return []
+
+    def describe(self) -> str:
+        if self.kind == "off":
+            return "off"
+        if self.kind == "constant":
+            return f"{self.value:g} V"
+        if self.kind == "temperature":
+            return f"target {self.value:g} C"
+        if self.kind == "step":
+            return f"{self.value:g} → {self.high:g} V at {self.delay_s * 1e6:g} us"
+        return (f"square {self.value:g}/{self.high:g} V, {self.period_s * 1e6:g} us, "
+                f"{self.duty * 100:g}%, delay {self.delay_s * 1e6:g} us")
+
+    def to_dict(self) -> dict:
+        return {"kind": self.kind, "value": self.value, "high": self.high, "period_s": self.period_s,
+                "duty": self.duty, "delay_s": self.delay_s}
+
+    @classmethod
+    def from_dict(cls, data: Mapping | None) -> "Waveform":
+        if not data:
+            return cls()
+        return cls(str(data.get("kind", "off")), float(data.get("value", 0)), float(data.get("high", 0)),
+                   float(data.get("period_s", 1e-3)), float(data.get("duty", 0.5)), float(data.get("delay_s", 0)))
+
+
+@dataclass(frozen=True)
+class Pad:
+    """A virtual circuit node drawn on the layout.
+
+    ``Drive`` pads are voltage channels, ``Ground`` pads are 0 V and ``Node`` pads are junctions.
+    A temperature waveform needs ``heater``: the heater whose temperature it sets.
+    """
+
+    name: str
+    kind: str
+    x: float
+    y: float
+    waveform: Waveform = Waveform()
+    heater: str = ""
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "kind": self.kind, "x": self.x, "y": self.y,
+                "waveform": self.waveform.to_dict(), "heater": self.heater}
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "Pad":
+        return cls(str(data["name"]), str(data["kind"]), float(data["x"]), float(data["y"]),
+                   Waveform.from_dict(data.get("waveform")), str(data.get("heater", "")))
+
+
+@dataclass(frozen=True)
+class Resistor:
     name: str
     node_a: str
     node_b: str
     resistance_ohm: float
 
+    def to_dict(self) -> dict:
+        return dict(vars(self))
 
-@dataclass
-class LumpedCircuitResult:
-    node_voltages_v: dict[str, float]
-    currents_a: dict[str, float]
-    powers_w: dict[str, float]
-    source_current_a: float
-    equivalent_resistance_ohm: float
-    source_node: str
-    ground_node: str
-    voltage_v: float
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "Resistor":
+        return cls(str(data["name"]), str(data["node_a"]), str(data["node_b"]), float(data["resistance_ohm"]))
 
 
-def solve_lumped_circuit(
-    resistors: Iterable[CircuitResistor],
-    source_node: str,
-    ground_node: str,
-    voltage_v: float,
-) -> LumpedCircuitResult:
-    """Solve an arbitrary resistor network using modified nodal analysis."""
+class CircuitNetwork:
+    """Linear resistor network with several drive channels and grounds.
 
-    resistors = tuple(
-        CircuitResistor(
-            resistor.name.strip(), resistor.node_a.strip(), resistor.node_b.strip(), resistor.resistance_ohm)
-        for resistor in resistors
-    )
-    source_node, ground_node = source_node.strip(), ground_node.strip()
-    if not source_node or not ground_node or source_node == ground_node:
-        raise ValueError("Source and ground must be two different named terminals")
-    if not np.isfinite(voltage_v) or voltage_v == 0:
-        raise ValueError("Pulse voltage must be finite and non-zero")
-    if not resistors:
-        raise ValueError("The lumped circuit has no resistors")
-    names = [resistor.name for resistor in resistors]
-    if any(not name for name in names) or len(names) != len(set(names)):
-        raise ValueError("Every resistor needs a unique non-empty name")
-    for resistor in resistors:
-        if not resistor.node_a.strip() or not resistor.node_b.strip():
-            raise ValueError(f"{resistor.name}: both terminals need a node name")
-        if resistor.node_a == resistor.node_b:
-            raise ValueError(f"{resistor.name}: terminals cannot use the same node")
-        if not np.isfinite(resistor.resistance_ohm) or resistor.resistance_ohm <= 0:
-            raise ValueError(f"{resistor.name}: resistance must be positive")
+    Node voltages are ``node_matrix @ u`` for the channel voltage vector ``u``.
+    Sections with neither a drive nor a ground pad are left out; a heater there is an error.
+    """
 
-    adjacency: dict[str, set[str]] = {}
-    for resistor in resistors:
-        adjacency.setdefault(resistor.node_a, set()).add(resistor.node_b)
-        adjacency.setdefault(resistor.node_b, set()).add(resistor.node_a)
-    if source_node not in adjacency or ground_node not in adjacency:
-        raise ValueError("Source and ground terminals must both occur in the resistor network")
-    connected = {source_node}
-    pending = [source_node]
-    while pending:
-        node = pending.pop()
-        for neighbour in adjacency[node] - connected:
-            connected.add(neighbour)
-            pending.append(neighbour)
-    if ground_node not in connected:
-        raise ValueError("No resistor path joins the source and ground terminals")
-    unused = set(adjacency) - connected
-    if unused:
-        raise ValueError(f"Terminal {sorted(unused)[0]!r} is in a disconnected circuit section")
+    def __init__(self, heaters: Sequence[tuple[Heater, float]], pads: Sequence[Pad],
+                 resistors: Sequence[Resistor]):
+        elements: list[tuple[str, str, str, float, bool]] = []
+        names: set[str] = set()
+        for heater, resistance in heaters:
+            elements.append((heater.name, heater.node_a, heater.node_b, float(resistance), True))
+        for resistor in resistors:
+            elements.append((resistor.name, resistor.node_a, resistor.node_b, float(resistor.resistance_ohm), False))
+        for name, a, b, r, _ in elements:
+            if not name or name in names:
+                raise ValueError(f"Element names must be unique and non-empty ({name!r})")
+            names.add(name)
+            if a == b:
+                raise ValueError(f"{name}: both ends are on node {a}")
+            if not np.isfinite(r) or r <= 0:
+                raise ValueError(f"{name}: resistance must be positive")
+        pad_names = [pad.name for pad in pads]
+        if len(set(pad_names)) != len(pad_names):
+            raise ValueError("Pad names must be unique")
+        heater_nodes = {node for heater, _ in heaters for node in (heater.node_a, heater.node_b)}
+        if heater_nodes & set(pad_names):
+            raise ValueError("A pad cannot use a heater terminal name")
+        known = heater_nodes | set(pad_names)
+        for name, a, b, _, heater in elements:
+            for node in (a, b):
+                if node not in known:
+                    raise ValueError(f"{name}: node {node!r} is neither a pad nor a heater contact")
+        self.channels = [pad for pad in pads if pad.kind == "Drive"]
+        grounds = {pad.name for pad in pads if pad.kind == "Ground"}
+        if not grounds:
+            raise ValueError("Add at least one Ground pad")
+        for pad in self.channels:
+            pad.waveform.validate(pad.name)
+            if pad.waveform.kind == "temperature" and pad.heater not in {h.name for h, _ in heaters}:
+                raise ValueError(f"{pad.name}: a temperature target needs the heater it controls")
+        fixed = grounds | {pad.name for pad in self.channels}
 
-    fixed = {source_node: float(voltage_v), ground_node: 0.0}
-    unknown = sorted(connected - set(fixed))
-    index = {node: number for number, node in enumerate(unknown)}
-    matrix = np.zeros((len(unknown), len(unknown)))
-    rhs = np.zeros(len(unknown))
-    for resistor in resistors:
-        conductance = 1.0 / resistor.resistance_ohm
-        for node, other in ((resistor.node_a, resistor.node_b), (resistor.node_b, resistor.node_a)):
-            if node not in index:
-                continue
-            row = index[node]
-            matrix[row, row] += conductance
-            if other in index:
-                matrix[row, index[other]] -= conductance
-            else:
-                rhs[row] += conductance * fixed[other]
-    voltages = dict(fixed)
-    if unknown:
-        try:
-            solution = np.linalg.solve(matrix, rhs)
-        except np.linalg.LinAlgError as exc:
-            raise ValueError("The resistor network is singular; check its terminal connections") from exc
-        voltages.update({node: float(solution[index[node]]) for node in unknown})
+        parent: dict[str, str] = {}
 
-    currents = {}
-    powers = {}
-    source_current = 0.0
-    for resistor in resistors:
-        current = (voltages[resistor.node_a] - voltages[resistor.node_b]) / resistor.resistance_ohm
-        currents[resistor.name] = float(current)
-        powers[resistor.name] = float(current * current * resistor.resistance_ohm)
-        if resistor.node_a == source_node:
-            source_current += current
-        if resistor.node_b == source_node:
-            source_current -= current
-    source_current = abs(float(source_current))
-    equivalent = abs(voltage_v) / source_current if source_current > 0 else float("inf")
-    return LumpedCircuitResult(
-        voltages, currents, powers, source_current, equivalent,
-        source_node, ground_node, float(voltage_v),
-    )
+        def root(node):
+            parent.setdefault(node, node)
+            while parent[node] != node:
+                parent[node] = parent[parent[node]]
+                node = parent[node]
+            return node
 
+        for _, a, b, _, _ in elements:
+            parent[root(a)] = root(b)
+        anchored = {root(node) for node in fixed if node in parent}
+        self.floating = [name for name, a, _, _, _ in elements if root(a) not in anchored]
+        for name, a, _, _, heater in elements:
+            if heater and root(a) not in anchored:
+                raise ValueError(f"Heater {name} is not connected to any drive or ground pad")
+        self.elements = [e for e in elements if root(e[1]) in anchored]
+        nodes = sorted({node for e in self.elements for node in e[1:3]} | fixed)
+        self.nodes = nodes
+        index = {node: i for i, node in enumerate(nodes)}
+        laplacian = np.zeros((len(nodes), len(nodes)))
+        for _, a, b, r, _ in self.elements:
+            g = 1.0 / r
+            i, j = index[a], index[b]
+            laplacian[i, i] += g
+            laplacian[j, j] += g
+            laplacian[i, j] -= g
+            laplacian[j, i] -= g
+        self.channel_names = [pad.name for pad in self.channels]
+        fixed_list = sorted(fixed)
+        drive = np.zeros((len(fixed_list), len(self.channels)))
+        for c, pad in enumerate(self.channels):
+            drive[fixed_list.index(pad.name), c] = 1.0
+        f_idx = [index[n] for n in fixed_list]
+        u_idx = [index[n] for n in nodes if n not in fixed]
+        matrix = np.zeros((len(nodes), len(self.channels)))
+        matrix[f_idx] = drive
+        if u_idx:
+            luu = laplacian[np.ix_(u_idx, u_idx)]
+            luf = laplacian[np.ix_(u_idx, f_idx)]
+            try:
+                matrix[u_idx] = np.linalg.solve(luu, -luf @ drive)
+            except np.linalg.LinAlgError as exc:
+                raise ValueError("The resistor network is singular") from exc
+        self.node_index = index
+        self.node_matrix = matrix
+        self.laplacian = laplacian
+        self.heater_names = [heater.name for heater, _ in heaters]
+        self.heater_resistance = np.array([float(r) for _, r in heaters])
+        self.heater_matrix = np.array(
+            [matrix[index[h.node_a]] - matrix[index[h.node_b]] for h, _ in heaters]).reshape(
+                len(heaters), len(self.channels))
 
-def build_heater_grid(
-    rectangle: tuple[float, float, float, float],
-    coordinate_unit_m: float,
-    heater_material: Material,
-    background: Material,
-    grid_um: float,
-    margin_um: float,
-    include_points: Iterable[np.ndarray] = (),
-    max_cells: int = 250_000,
-) -> tuple[GridModel, np.ndarray]:
-    """Build a cropped thermal mesh containing one axis-aligned heater rectangle."""
+    def node_voltages(self, u: np.ndarray) -> dict[str, float]:
+        values = self.node_matrix @ np.asarray(u, dtype=float)
+        return {node: float(values[i]) for node, i in self.node_index.items()}
 
-    x0, y0, x1, y1 = map(float, rectangle)
-    if not all(np.isfinite((x0, y0, x1, y1))) or x1 <= x0 or y1 <= y0:
-        raise ValueError("Heater rectangle must have positive width and height")
-    if not np.isfinite(coordinate_unit_m) or coordinate_unit_m <= 0:
-        raise ValueError("GDS coordinate unit must be positive")
-    key = (-1, 0)
-    polygon = np.asarray(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), dtype=float)
-    layers = [LayerGeometry(key, (polygon,))]
-    included = [np.asarray(points, dtype=float) for points in include_points]
-    if included:
-        for points in included:
-            if points.ndim != 2 or points.shape[1] != 2 or not np.all(np.isfinite(points)):
-                raise ValueError("Included domain points must be finite x/y arrays")
-        all_points = np.vstack((polygon, *included))
-        bx0, by0 = all_points.min(axis=0)
-        bx1, by1 = all_points.max(axis=0)
-        boundary = np.asarray(((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)))
-        layers.append(LayerGeometry((-2, 0), (boundary,)))
-    layout = LayoutGeometry(Path("<rectangular heater>"), "HEATER", coordinate_unit_m, tuple(layers))
-    grid = build_grid(
-        layout, {key: heater_material}, grid_um, background,
-        margin_um=margin_um, max_cells=max_cells,
-    )
-    mask = grid.polygon_masks[(key, 0)]
-    if not mask.any():
-        raise ValueError("The heater is smaller than the grid; use a finer grid")
-    return grid, mask
+    def heater_powers(self, u: np.ndarray) -> np.ndarray:
+        return (self.heater_matrix @ np.asarray(u, dtype=float)) ** 2 / self.heater_resistance
+
+    def element_report(self, u: np.ndarray) -> list[dict]:
+        v = self.node_matrix @ np.asarray(u, dtype=float)
+        report = []
+        for name, a, b, r, heater in self.elements:
+            current = (v[self.node_index[a]] - v[self.node_index[b]]) / r
+            report.append({"name": name, "node_a": a, "node_b": b, "resistance_ohm": r,
+                           "current_a": float(current), "power_w": float(current ** 2 * r), "heater": heater})
+        return report
+
+    def channel_currents(self, u: np.ndarray) -> np.ndarray:
+        injected = self.laplacian @ (self.node_matrix @ np.asarray(u, dtype=float))
+        return np.array([injected[self.node_index[name]] for name in self.channel_names])
 
 
-def electrical_from_lumped(
-    grid: GridModel,
-    heater_mask: np.ndarray,
-    circuit: LumpedCircuitResult,
-    heater_name: str,
-) -> ElectricalResult:
-    """Deposit one lumped resistor's Joule power uniformly in its 2D footprint."""
-
-    mask = np.asarray(heater_mask, dtype=bool)
-    if mask.shape != grid.shape or not mask.any():
-        raise ValueError("Heater mask must contain cells on the thermal grid")
-    if heater_name not in circuit.powers_w:
-        raise ValueError(f"The circuit has no heater resistor named {heater_name!r}")
-    power = np.zeros(grid.shape)
-    power[mask] = circuit.powers_w[heater_name] / int(mask.sum())
-    potential = np.full(grid.shape, np.nan)
-    return ElectricalResult(
-        potential, power, circuit.source_current_a, circuit.equivalent_resistance_ohm,
-        circuit.voltage_v, circuit,
-    )
-
-
-def solve_electrical(
-    grid: GridModel,
-    source_mask: np.ndarray,
-    ground_mask: np.ndarray,
-    voltage_v: float,
-    conductivity_floor: float = 1e-12,
-) -> ElectricalResult:
-    """Solve ``div(sigma * thickness * grad(V)) = 0`` and cell Joule power."""
-
-    import scipy.sparse as sp
-    import scipy.sparse.linalg as spla
-
-    if not np.isfinite(voltage_v) or voltage_v == 0:
-        raise ValueError("Pulse voltage must be finite and non-zero")
-    source = np.asarray(source_mask, dtype=bool)
-    ground = np.asarray(ground_mask, dtype=bool)
-    if source.shape != grid.shape or ground.shape != grid.shape:
-        raise ValueError("Pad masks must match the simulation grid")
-    if np.any(source & ground):
-        raise ValueError("Driven and ground pads overlap")
-    sheet = grid.sigma * grid.thickness_m
-    conductive = sheet > conductivity_floor * grid.thickness_m
-    source &= conductive
-    ground &= conductive
-    if not source.any() or not ground.any():
-        raise ValueError("Both selected pads must cover electrically conductive material")
-    from_source = _reachable(conductive, source)
-    if not np.any(from_source & ground):
-        raise ValueError("No conductive path joins the selected pads")
-    active = from_source
-    fixed = source | ground
-    unknown = active & ~fixed
-    index = np.full(grid.shape, -1, dtype=int)
-    index[unknown] = np.arange(unknown.sum())
-    rows: list[int] = []
-    cols: list[int] = []
-    data: list[float] = []
-    rhs = np.zeros(int(unknown.sum()))
-    diagonal = np.zeros(int(unknown.sum()))
-
-    gx = _harmonic(sheet[:, :-1], sheet[:, 1:]) * grid.dy_m / grid.dx_m
-    gy = _harmonic(sheet[:-1, :], sheet[1:, :]) * grid.dx_m / grid.dy_m
-
-    def add_faces(a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray], conductance: np.ndarray) -> None:
-        ai, aj = a
-        bi, bj = b
-        valid = active[ai, aj] & active[bi, bj] & (conductance > 0)
-        for i1, j1, i2, j2, g in zip(ai[valid], aj[valid], bi[valid], bj[valid], conductance[valid]):
-            u1, u2 = index[i1, j1], index[i2, j2]
-            if u1 >= 0:
-                diagonal[u1] += g
-                if u2 >= 0:
-                    rows.append(u1)
-                    cols.append(u2)
-                    data.append(-g)
-                elif source[i2, j2]:
-                    rhs[u1] += g * voltage_v
-            if u2 >= 0:
-                diagonal[u2] += g
-                if u1 >= 0:
-                    rows.append(u2)
-                    cols.append(u1)
-                    data.append(-g)
-                elif source[i1, j1]:
-                    rhs[u2] += g * voltage_v
-
-    iy, ix = np.indices(grid.shape)
-    add_faces((iy[:, :-1], ix[:, :-1]), (iy[:, 1:], ix[:, 1:]), gx)
-    add_faces((iy[:-1, :], ix[:-1, :]), (iy[1:, :], ix[1:, :]), gy)
-    rows.extend(range(len(diagonal)))
-    cols.extend(range(len(diagonal)))
-    data.extend(diagonal)
-    matrix = sp.csr_matrix((data, (rows, cols)), shape=(len(diagonal), len(diagonal)))
-    potential = np.full(grid.shape, np.nan)
-    potential[ground] = 0.0
-    potential[source] = voltage_v
-    if unknown.any():
-        potential[unknown] = spla.spsolve(matrix, rhs)
-
-    power = np.zeros(grid.shape)
-    current = 0.0
-
-    def dissipate(a, b, conductance):
-        nonlocal current
-        ai, aj = a
-        bi, bj = b
-        valid = active[ai, aj] & active[bi, bj] & (conductance > 0)
-        va, vb, g = potential[ai[valid], aj[valid]], potential[bi[valid], bj[valid]], conductance[valid]
-        loss = g * (va - vb) ** 2
-        np.add.at(power, (ai[valid], aj[valid]), loss / 2)
-        np.add.at(power, (bi[valid], bj[valid]), loss / 2)
-        source_a, source_b = source[ai[valid], aj[valid]], source[bi[valid], bj[valid]]
-        current += float(np.sum(g[source_a] * (va[source_a] - vb[source_a])))
-        current += float(np.sum(g[source_b] * (vb[source_b] - va[source_b])))
-
-    dissipate((iy[:, :-1], ix[:, :-1]), (iy[:, 1:], ix[:, 1:]), gx)
-    dissipate((iy[:-1, :], ix[:-1, :]), (iy[1:, :], ix[1:, :]), gy)
-    current = abs(current)
-    resistance = abs(voltage_v) / current if current > 0 else float("inf")
-    return ElectricalResult(potential, power, current, resistance, voltage_v)
-
-
-@dataclass
-class SimulationResult:
-    times_s: np.ndarray
-    temperature_c: np.ndarray
-    max_temperature_c: np.ndarray
-    electrical: ElectricalResult
-    pulse_duration_s: float
-    ambient_c: float
-    arm_traces: dict[str, "ArmTemperatureTrace"] = field(default_factory=dict)
-
-    @property
-    def peak_temperature_c(self) -> float:
-        return float(self.max_temperature_c.max())
-
+# ---------------------------------------------------------------------------
+# MZI arm probes
+# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class ArmProbe:
@@ -615,16 +845,6 @@ class ArmProbe:
     name: str
     hot_points: np.ndarray
     cold_points: np.ndarray
-
-    def validate(self) -> None:
-        if not self.name.strip():
-            raise ValueError("An arm probe needs a name")
-        for label, points in (("hot", self.hot_points), ("cold", self.cold_points)):
-            points = np.asarray(points)
-            if points.ndim != 2 or points.shape[1] != 2 or len(points) < 2:
-                raise ValueError(f"{self.name}: {label} arm needs at least two x/y points")
-            if not np.all(np.isfinite(points)):
-                raise ValueError(f"{self.name}: {label} arm points must be finite")
 
 
 @dataclass(frozen=True)
@@ -639,133 +859,253 @@ class ArmTemperatureTrace:
         return self.hot_temperature_c - self.cold_temperature_c
 
 
-def _sample_temperature_at_points(grid: GridModel, frames: np.ndarray, points: np.ndarray) -> np.ndarray:
-    """Bilinearly sample every temperature frame and average over one arm."""
+def _sampling_row(grid: ThermalGrid, points: np.ndarray) -> np.ndarray:
+    """Dense weights giving the bilinear mean temperature along a polyline."""
 
     points = np.asarray(points, dtype=float)
     xmin, xmax, ymin, ymax = grid.extent
-    if (np.any(points[:, 0] < xmin) or np.any(points[:, 0] > xmax) or
-            np.any(points[:, 1] < ymin) or np.any(points[:, 1] > ymax)):
-        raise ValueError("An arm probe lies outside the thermal domain; increase the margin")
-    fx = (points[:, 0] - grid.x[0]) / (grid.x[1] - grid.x[0])
-    fy = (points[:, 1] - grid.y[0]) / (grid.y[1] - grid.y[0])
-    fx = np.clip(fx, 0, len(grid.x) - 1)
-    fy = np.clip(fy, 0, len(grid.y) - 1)
-    ix0 = np.floor(fx).astype(int)
-    iy0 = np.floor(fy).astype(int)
-    ix1 = np.minimum(ix0 + 1, len(grid.x) - 1)
-    iy1 = np.minimum(iy0 + 1, len(grid.y) - 1)
+    if (points[:, 0].min() < xmin or points[:, 0].max() > xmax or
+            points[:, 1].min() < ymin or points[:, 1].max() > ymax):
+        raise ValueError("An arm probe lies outside the thermal domain")
+    ny, nx = grid.shape
+    fx = np.clip((points[:, 0] - grid.x[0]) / grid.step, 0, nx - 1)
+    fy = np.clip((points[:, 1] - grid.y[0]) / grid.step, 0, ny - 1)
+    ix0, iy0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
+    ix1, iy1 = np.minimum(ix0 + 1, nx - 1), np.minimum(iy0 + 1, ny - 1)
     tx, ty = fx - ix0, fy - iy0
-    values = (
-        frames[:, iy0, ix0] * ((1 - tx) * (1 - ty))[None, :] +
-        frames[:, iy0, ix1] * (tx * (1 - ty))[None, :] +
-        frames[:, iy1, ix0] * ((1 - tx) * ty)[None, :] +
-        frames[:, iy1, ix1] * (tx * ty)[None, :]
-    )
-    return values.mean(axis=1)
+    row = np.zeros(ny * nx)
+    for iy, ix, w in ((iy0, ix0, (1 - tx) * (1 - ty)), (iy0, ix1, tx * (1 - ty)),
+                      (iy1, ix0, (1 - tx) * ty), (iy1, ix1, tx * ty)):
+        np.add.at(row, iy * nx + ix, w / len(points))
+    return row
 
 
-def calculate_arm_traces(
-    grid: GridModel,
-    result: SimulationResult,
-    probes: Iterable[ArmProbe],
-) -> dict[str, ArmTemperatureTrace]:
-    """Return full-arm mean temperatures and hot-minus-cold traces."""
+# ---------------------------------------------------------------------------
+# Transient simulation
+# ---------------------------------------------------------------------------
 
-    traces = {}
+class SimulationCancelled(Exception):
+    pass
+
+
+@dataclass
+class NetworkResult:
+    times_s: np.ndarray
+    heater_names: list[str]
+    heater_temperature_c: np.ndarray     # (heaters, times), Joule-power-weighted heater mean
+    heater_power_w: np.ndarray           # (heaters, times)
+    channel_names: list[str]
+    channel_voltage_v: np.ndarray        # (channels, times)
+    frame_times_s: np.ndarray
+    frames: np.ndarray                   # (frames, ny, nx) temperature in C
+    ambient_c: float
+    arm_traces: dict[str, ArmTemperatureTrace]
+    temperature_voltages: dict[str, float]
+    steady_matrix: np.ndarray | None     # K per W: heater j mean rise for 1 W in heater k
+
+    @property
+    def peak_temperature_c(self) -> float:
+        return float(self.frames.max())
+
+    def voltages_at(self, index: int) -> np.ndarray:
+        return self.channel_voltage_v[:, index]
+
+
+def network_domain(solutions: Sequence[HeaterSolution], probes: Sequence[ArmProbe], margin: float):
+    boxes = [s.bounds for s in solutions]
     for probe in probes:
-        probe.validate()
-        if probe.name in traces:
-            raise ValueError(f"Duplicate arm probe name {probe.name!r}")
-        hot = _sample_temperature_at_points(grid, result.temperature_c, probe.hot_points)
-        cold = _sample_temperature_at_points(grid, result.temperature_c, probe.cold_points)
-        traces[probe.name] = ArmTemperatureTrace(probe.name, result.times_s, hot, cold)
-    return traces
+        points = np.vstack((probe.hot_points, probe.cold_points))
+        boxes.append((points[:, 0].min(), points[:, 1].min(), points[:, 0].max(), points[:, 1].max()))
+    if not boxes:
+        raise ValueError("Define at least one heater")
+    boxes = np.asarray(boxes, dtype=float)
+    return (boxes[:, 0].min() - margin, boxes[:, 1].min() - margin,
+            boxes[:, 2].max() + margin, boxes[:, 3].max() + margin)
 
 
-def simulate_pulse(
-    grid: GridModel,
-    electrical: ElectricalResult,
-    pulse_duration_s: float,
+def heater_source_matrix(grid: ThermalGrid, solutions: Sequence[HeaterSolution]):
+    """Sparse (cells x heaters) matrix: 1 W of heater k spread onto the thermal grid."""
+
+    import scipy.sparse as sp
+
+    ny, nx = grid.shape
+    rows, cols, data = [], [], []
+    for k, solution in enumerate(solutions):
+        r, c = np.nonzero(solution.power_fraction > 0)
+        iy, ix = grid.cell_index(solution.x[c], solution.y[r])
+        if iy.min() < 0 or ix.min() < 0 or iy.max() >= ny or ix.max() >= nx:
+            raise ValueError(f"Heater {solution.heater.name} lies outside the thermal domain")
+        rows.append(iy * nx + ix)
+        cols.append(np.full(len(r), k))
+        data.append(solution.power_fraction[r, c])
+    if not rows:
+        return sp.csc_matrix((ny * nx, 0))
+    return sp.csc_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))),
+                         shape=(ny * nx, len(solutions)))
+
+
+def simulate_network(
+    grid: ThermalGrid,
+    solutions: Sequence[HeaterSolution],
+    circuit: CircuitNetwork,
     total_time_s: float,
     time_step_s: float,
     ambient_c: float = 20.0,
     substrate_h_w_m2k: float = 1e5,
-    sample_count: int = 151,
-    progress=None,
-) -> SimulationResult:
-    """Implicit-Euler transient thermal solve for a rectangular voltage pulse."""
+    probes: Sequence[ArmProbe] = (),
+    frame_count: int = 101,
+    start_steady: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    max_steps: int = 50_000,
+) -> NetworkResult:
+    """Implicit-Euler transient with every channel following its own waveform.
+
+    ``temperature`` channels are open loop: at t = 0 their voltage is chosen so that,
+    in steady state with every other channel at its t = 0 voltage, the controlled
+    heater reaches its target. The voltage is then held.
+    """
 
     import scipy.sparse as sp
     import scipy.sparse.linalg as spla
 
-    values = (pulse_duration_s, total_time_s, time_step_s, ambient_c, substrate_h_w_m2k)
-    if not all(np.isfinite(values)):
-        raise ValueError("Thermal simulation settings must be finite")
-    if pulse_duration_s < 0 or total_time_s <= 0 or time_step_s <= 0:
-        raise ValueError("Pulse duration cannot be negative; total time and time step must be positive")
-    if pulse_duration_s > total_time_s:
-        raise ValueError("Pulse duration cannot exceed total simulation time")
+    values = (total_time_s, time_step_s, ambient_c, substrate_h_w_m2k)
+    if not all(np.isfinite(values)) or total_time_s <= 0 or time_step_s <= 0:
+        raise ValueError("Total time and time step must be positive")
     if substrate_h_w_m2k < 0:
-        raise ValueError("Substrate heat-transfer coefficient cannot be negative")
-    # Avoid an extra step when two decimal inputs convert to a ratio such as
-    # 30.000000000000004 in binary floating point.
-    steps = int(np.ceil(total_time_s / time_step_s - 1e-12))
-    if steps > 20_000:
-        raise ValueError("Simulation exceeds 20,000 time steps; increase the time step")
+        raise ValueError("The substrate heat-transfer coefficient cannot be negative")
+    if [s.heater.name for s in solutions] != circuit.heater_names:
+        raise ValueError("Heater solutions do not match the circuit")
+    steps = int(np.ceil(total_time_s / time_step_s - 1e-9))
+    if steps > max_steps:
+        raise ValueError(f"{steps:,} time steps exceed the limit of {max_steps:,}; increase the time step")
     dt = total_time_s / steps
     ny, nx = grid.shape
-    count = nx * ny
-    area = grid.dx_m * grid.dy_m
-    heat_capacity = grid.density * grid.heat_capacity * grid.thickness_m * area
-    thermal_sheet = grid.thermal_k * grid.thickness_m
-    gx = _harmonic(thermal_sheet[:, :-1], thermal_sheet[:, 1:]) * grid.dy_m / grid.dx_m
-    gy = _harmonic(thermal_sheet[:-1, :], thermal_sheet[1:, :]) * grid.dx_m / grid.dy_m
-    index = np.arange(count).reshape(grid.shape)
-    rows: list[np.ndarray] = []
-    cols: list[np.ndarray] = []
-    data: list[np.ndarray] = []
-    diagonal = heat_capacity.ravel() / dt + substrate_h_w_m2k * area
+    count = ny * nx
+    area = grid.step_m ** 2
+    gx = _harmonic(grid.sheet_conductance[:, :-1], grid.sheet_conductance[:, 1:])
+    gy = _harmonic(grid.sheet_conductance[:-1, :], grid.sheet_conductance[1:, :])
+    conduction = _laplacian(gx, gy, grid.shape)
+    leak = substrate_h_w_m2k * area
+    stiffness = (conduction + sp.identity(count, format="csr") * leak).tocsc()
+    capacity = grid.areal_capacity.ravel() * area
+    source = heater_source_matrix(grid, solutions)          # cells x heaters
+    sensor = source.T.tocsr()                                # weights sum to 1 per heater
+    channels = circuit.channels
+    kinds = [pad.waveform.kind for pad in channels]
+    needs_steady = start_steady or "temperature" in kinds
 
-    def faces(a, b, conductance):
-        ia, ib, g = index[a].ravel(), index[b].ravel(), conductance.ravel()
-        rows.extend((ia, ib))
-        cols.extend((ib, ia))
-        data.extend((-g, -g))
-        np.add.at(diagonal, ia, g)
-        np.add.at(diagonal, ib, g)
+    steady_matrix = None
+    steady_solve = None
+    if needs_steady:
+        if leak <= 0:
+            raise ValueError("Steady states and temperature targets need a substrate h above zero")
+        steady_solve = spla.factorized(stiffness)
+        responses = np.column_stack([steady_solve(source[:, k].toarray().ravel())
+                                     for k in range(source.shape[1])]) if source.shape[1] else np.zeros((count, 0))
+        steady_matrix = np.asarray(sensor @ responses)
 
-    faces((slice(None), slice(None, -1)), (slice(None), slice(1, None)), gx)
-    faces((slice(None, -1), slice(None)), (slice(1, None), slice(None)), gy)
-    rows.append(index.ravel())
-    cols.append(index.ravel())
-    data.append(diagonal)
-    matrix = sp.csc_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))),
-                           shape=(count, count))
-    solver = spla.factorized(matrix)
-    relative = np.zeros(count)
-    capacity_term = heat_capacity.ravel() / dt
-    leak_ambient = substrate_h_w_m2k * area * 0.0  # relative temperature has ambient = 0
-    wanted = np.linspace(0, steps, min(sample_count, steps + 1)).round().astype(int)
-    # Always retain the pulse edge, even when a long run is down-sampled for the UI.
-    last_on = min(steps, max(0, int(np.floor(pulse_duration_s / dt + 0.5 + 1e-12))))
-    wanted = np.unique(np.concatenate((wanted, (last_on, min(steps, last_on + 1)))))
-    frames = [np.full(grid.shape, ambient_c, dtype=np.float32)]
-    times = [0.0]
-    maxima = [ambient_c]
-    wanted_set = set(map(int, wanted[1:]))
-    for step in range(1, steps + 1):
-        midpoint = (step - 0.5) * dt
-        applied = electrical.power_w.ravel() if midpoint <= pulse_duration_s else 0.0
-        relative = solver(capacity_term * relative + leak_ambient + applied)
-        if step in wanted_set:
-            field = (relative.reshape(grid.shape) + ambient_c).astype(np.float32)
-            frames.append(field)
-            times.append(step * dt)
-            maxima.append(float(field.max()))
-        if progress is not None and (step == steps or step % max(1, steps // 100) == 0):
-            progress(step, steps)
-    return SimulationResult(
-        np.asarray(times), np.asarray(frames), np.asarray(maxima), electrical,
-        pulse_duration_s, ambient_c,
-    )
+    def channel_voltages(t: float, fixed: dict[int, float]) -> np.ndarray:
+        u = np.array([float(pad.waveform.voltage(t)) for pad in channels])
+        for c, value in fixed.items():
+            u[c] = value
+        return u
+
+    temperature_voltages: dict[str, float] = {}
+    fixed: dict[int, float] = {}
+    targets = [c for c, kind in enumerate(kinds) if kind == "temperature"]
+    if targets:
+        fixed = _solve_temperature_targets(circuit, steady_matrix, channel_voltages(0.0, {}), targets, ambient_c)
+        temperature_voltages = {channels[c].name: v for c, v in fixed.items()}
+
+    edges = sorted({e for pad in channels for e in pad.waveform.edges(total_time_s)})
+    edge_steps = {int(round(e / dt)) for e in edges if 0 < e < total_time_s}
+    wanted = set(np.linspace(0, steps, min(max(2, frame_count), steps + 1)).round().astype(int).tolist())
+    if len(edge_steps) <= frame_count:
+        wanted |= {s for e in edge_steps for s in (e, min(steps, e + 1)) if 0 <= s <= steps}
+
+    times = np.arange(steps + 1) * dt
+    heater_t = np.zeros((len(solutions), steps + 1))
+    heater_p = np.zeros_like(heater_t)
+    channel_v = np.zeros((len(channels), steps + 1))
+    probe_rows = []
+    for probe in probes:
+        probe_rows.append(_sampling_row(grid, probe.hot_points))
+        probe_rows.append(_sampling_row(grid, probe.cold_points))
+    probe_matrix = sp.csr_matrix(np.vstack(probe_rows)) if probe_rows else None
+    probe_values = np.zeros((len(probe_rows), steps + 1))
+
+    u0 = channel_voltages(0.0, fixed)
+    p0 = circuit.heater_powers(u0)
+    rise = steady_solve(source @ p0) if start_steady else np.zeros(count)
+    system = spla.factorized((stiffness + sp.diags(capacity / dt)).tocsc())
+
+    frames, frame_times = [], []
+
+    def record(n, u, p):
+        heater_t[:, n] = sensor @ rise + ambient_c
+        heater_p[:, n] = p
+        channel_v[:, n] = u
+        if probe_matrix is not None:
+            probe_values[:, n] = probe_matrix @ rise + ambient_c
+        if n in wanted:
+            frames.append((rise.reshape(grid.shape) + ambient_c).astype(np.float32))
+            frame_times.append(n * dt)
+
+    record(0, u0, p0)
+    for n in range(1, steps + 1):
+        if cancelled is not None and cancelled():
+            raise SimulationCancelled()
+        u = channel_voltages((n - 0.5) * dt, fixed)
+        p = circuit.heater_powers(u)
+        rise = system(capacity / dt * rise + source @ p)
+        record(n, u, p)
+        if progress is not None and (n == steps or n % max(1, steps // 200) == 0):
+            progress(n, steps)
+
+    traces = {}
+    for i, probe in enumerate(probes):
+        traces[probe.name] = ArmTemperatureTrace(probe.name, times, probe_values[2 * i], probe_values[2 * i + 1])
+    return NetworkResult(times, list(circuit.heater_names), heater_t, heater_p, list(circuit.channel_names),
+                         channel_v, np.asarray(frame_times), np.asarray(frames), ambient_c, traces,
+                         temperature_voltages, steady_matrix)
+
+
+def _solve_temperature_targets(circuit: CircuitNetwork, steady: np.ndarray, u: np.ndarray,
+                               targets: Sequence[int], ambient_c: float) -> dict[int, float]:
+    from scipy.optimize import least_squares
+
+    heater_index = {name: k for k, name in enumerate(circuit.heater_names)}
+    controlled = [heater_index[circuit.channels[c].heater] for c in targets]
+    if len(set(controlled)) != len(controlled):
+        raise ValueError("Two temperature channels control the same heater")
+    wanted = np.array([circuit.channels[c].waveform.value - ambient_c for c in targets])
+    u = np.array(u, dtype=float)
+    u[list(targets)] = 0.0
+    baseline = steady[controlled] @ circuit.heater_powers(u)
+    for c, need, base in zip(targets, wanted, baseline):
+        if need < base - 1e-9:
+            raise ValueError(f"{circuit.channels[c].name}: target {need + ambient_c:.4g} C is below the "
+                             f"{base + ambient_c:.4g} C its heater already reaches from the other channels")
+    # Start from the decoupled estimate: own-heater response only.
+    gain = np.array([steady[k, k] for k in controlled])
+    power = np.maximum(wanted - baseline, 0) / gain
+    heater_v = np.sqrt(power * circuit.heater_resistance[controlled])
+    coupling = circuit.heater_matrix[np.ix_(controlled, list(targets))]
+    try:
+        guess = np.abs(np.linalg.lstsq(coupling, heater_v, rcond=None)[0])
+    except np.linalg.LinAlgError:
+        guess = np.ones(len(targets))
+
+    def residual(values):
+        trial = u.copy()
+        trial[list(targets)] = values
+        return steady[controlled] @ circuit.heater_powers(trial) - wanted
+
+    solution = least_squares(residual, guess, bounds=(0, np.inf), xtol=1e-12, ftol=1e-12)
+    error = np.abs(residual(solution.x))
+    if np.any(error > 1e-3 + 1e-6 * np.abs(wanted)):
+        worst = int(np.argmax(error))
+        raise ValueError(f"{circuit.channels[targets[worst]].name}: cannot reach its temperature target "
+                         "(check that the channel drives that heater)")
+    return {c: float(v) for c, v in zip(targets, solution.x)}

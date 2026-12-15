@@ -1,7 +1,13 @@
-"""Tkinter front end for the standalone 2D electro-thermal simulator."""
+"""Tkinter front end of the GDS 2D electro-thermal simulator.
+
+Workflow: load a GDS, give its layers thermal roles, click each heater's two
+contacts, draw the lumped drive circuit (pads and resistors) on the layout,
+give every drive pad a waveform, then run the transient.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 import tkinter as tk
@@ -11,30 +17,82 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
-from benes.gui.theme import ACCENT, BG, PANEL, TEXT, apply_theme
+from benes.gui.theme import ACCENT, BG, PANEL, TEXT, WIRE, apply_theme
 from benes.gui.widgets import VerticalScrolledFrame
 from benes.thermal.model import (
+    DEFAULT_ROLE_MATERIAL,
     MATERIAL_PRESETS,
+    PAD_KINDS,
+    ROLE_HELP,
+    ROLES,
     ArmProbe,
-    CircuitResistor,
-    GridModel,
+    CircuitNetwork,
+    Heater,
+    HeaterSolution,
+    LayerSetting,
     LayoutGeometry,
     Material,
-    SimulationResult,
-    build_grid,
-    build_heater_grid,
-    calculate_arm_traces,
-    electrical_from_lumped,
+    NetworkResult,
+    Pad,
+    Resistor,
+    SimulationCancelled,
+    ThermalGrid,
+    Waveform,
+    build_thermal_grid,
+    extract_heater,
     load_gds,
-    simulate_pulse,
-    solve_lumped_circuit,
-    solve_electrical,
+    network_domain,
+    simulate_network,
 )
-
+from benes.thermal.project import DEFAULT_SETTINGS, Project, default_setting, key_text
 
 # Notebook tabs that are not yet mapped have a 1x1 px canvas; constrained layout
 # then warns harmlessly until the tab is shown at its real size.
 warnings.filterwarnings("ignore", message="constrained_layout not applied because axes sizes collapsed")
+
+ROLE_COLORS = {"Heater": "#ff9f43", "Routing": "#c8b26a", "Passive": "#3fb7a5", "Trench": "#b197fc",
+               "Ignore": "#6c7a90"}
+PAD_COLORS = {"Drive": "#ff6b6b", "Ground": "#4dabf7", "Node": "#c0c8d4"}
+HOT_COLOR, COLD_COLOR = "#ff6b6b", "#4dabf7"
+FOCUS_PAD_UM = 300.0
+LARGE_LAYER = 20_000
+SMALL_IGNORED_LAYER = 3_000
+
+WAVEFORM_LABELS = {
+    "off": "Off (0 V)",
+    "constant": "Constant voltage",
+    "step": "Step",
+    "square": "Square wave",
+    "temperature": "Temperature target (open loop)",
+}
+
+
+def _style_matplotlib():
+    import matplotlib
+
+    matplotlib.rcParams.update({
+        "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
+        "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": WIRE,
+        "xtick.color": TEXT, "ytick.color": TEXT, "axes.titlecolor": TEXT,
+        "grid.color": WIRE, "legend.facecolor": PANEL, "legend.edgecolor": WIRE,
+        "legend.labelcolor": TEXT, "font.size": 9,
+    })
+
+
+def _plain(text) -> str:
+    """Escape '$' so matplotlib never reads a GDS or user name as math text."""
+    return str(text).replace("$", r"\$")
+
+
+def _number(variable: tk.StringVar, label: str) -> float:
+    try:
+        value = float(variable.get())
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a number") from exc
+    if not np.isfinite(value):
+        raise ValueError(f"{label} must be finite")
+    return value
+
 
 class ThermalSimulatorApp(tk.Tk):
     """Independent desktop application; it does not initialise controller hardware."""
@@ -42,209 +100,183 @@ class ThermalSimulatorApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("GDS 2D electro-thermal simulator")
-        self.geometry("1280x800")
-        self.minsize(940, 620)
+        self.geometry("1440x880")
+        self.minsize(1000, 640)
         self.configure(background=BG)
         apply_theme(self)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
+        self.project = Project()
         self.layout: LayoutGeometry | None = None
-        self.gds_path: Path | None = None
         self.cell_names: tuple[str, ...] = ()
-        self.assignments: dict[tuple[int, int], Material | None] = {}
-        self.background = MATERIAL_PRESETS["Silicon dioxide"]
-        self.heater_material = MATERIAL_PRESETS["Titanium nitride"]
-        self.external_resistors = [
-            CircuitResistor("input lead", "VIN", "H+", 1.0),
-            CircuitResistor("return lead", "H-", "GND", 1.0),
-        ]
-        self.heater_polygon = None
-        self.arm_probes: dict[str, ArmProbe] = {}
-        self.grid: GridModel | None = None
-        self.source_polygon = None
-        self.ground_polygon = None
-        self.source_point = None
-        self.ground_point = None
-        self.result: SimulationResult | None = None
-        self.last_settings = {}
+        self.solutions: dict[str, HeaterSolution] = {}
+        self.result: NetworkResult | None = None
+        self.result_grid: ThermalGrid | None = None
+        self.result_circuit: CircuitNetwork | None = None
+        self.result_heaters: list[Heater] = []
         self.pick_mode: str | None = None
+        self.pick_memory: dict = {}
+        self.layout_axis = None
         self._running = False
-        self._temperature_image = None
+        self._cancel = threading.Event()
         self._animation_after = None
+        self._temperature_image = None
+        self._electrical_text = None
+        self._time_markers = ()
+        self._electrical_markers = ()
+        self._fit_layout = True
 
         self._build_menu()
         self._build_ui()
         self._build_plots()
+        self.bind("<Escape>", lambda _event: self.cancel_pick())
+        self.refresh_all()
         self._set_status("Load a GDS file to begin")
 
+    # ------------------------------------------------------------------ UI
     def _build_menu(self):
         menu = tk.Menu(self)
         file_menu = tk.Menu(menu, tearoff=False)
         file_menu.add_command(label="Load GDS...", command=self.load_dialog)
+        file_menu.add_separator()
+        file_menu.add_command(label="Open simulator setup...", command=self.open_setup)
+        file_menu.add_command(label="Save simulator setup...", command=self.save_setup)
+        file_menu.add_separator()
         file_menu.add_command(label="Export results...", command=self.export_results)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.destroy)
         menu.add_cascade(label="File", menu=file_menu)
         self.configure(menu=menu)
 
+    @staticmethod
+    def _section(parent, title):
+        box = ttk.LabelFrame(parent, text=title, padding=8)
+        box.pack(fill="x", pady=(0, 8))
+        return box
+
+    @staticmethod
+    def _buttons(parent, *items):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(5, 0))
+        for number, (text, command) in enumerate(items):
+            ttk.Button(row, text=text, command=command).pack(
+                side="left", expand=True, fill="x", padx=(0 if number == 0 else 4, 0))
+        return row
+
+    @staticmethod
+    def _tree(parent, columns, height=5, selectmode="browse"):
+        tree = ttk.Treeview(parent, columns=[c[0] for c in columns[1:]], show="tree headings",
+                            height=height, selectmode=selectmode)
+        for number, (key, title, width) in enumerate(columns):
+            column = "#0" if number == 0 else key
+            tree.heading(column, text=title)
+            tree.column(column, width=width, stretch=number == 0)
+        tree.pack(fill="x")
+        return tree
+
+    @staticmethod
+    def _entry_row(parent, label: str, initial) -> tk.StringVar:
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text=label).pack(side="left")
+        variable = tk.StringVar(value=str(initial))
+        ttk.Entry(row, textvariable=variable, width=12).pack(side="right")
+        return variable
+
     def _build_ui(self):
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True)
         scroller = VerticalScrolledFrame(body)
-        scroller.configure(width=355)
+        scroller.configure(width=390)
         body.add(scroller, weight=0)
         controls = scroller.content
         controls.configure(padding=10)
         self.views = ttk.Notebook(body)
         body.add(self.views, weight=1)
 
-        layout_box = ttk.LabelFrame(controls, text="1. GDS layout", padding=8)
-        layout_box.pack(fill="x", pady=(0, 8))
-        ttk.Button(layout_box, text="Load GDS...", command=self.load_dialog).pack(fill="x")
-        ttk.Label(layout_box, text="Top cell").pack(anchor="w", pady=(8, 2))
+        box = self._section(controls, "1. Layout and setup")
+        self._buttons(box, ("Load GDS...", self.load_dialog))
+        self._buttons(box, ("Open setup...", self.open_setup), ("Save setup...", self.save_setup))
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="Cell").pack(side="left")
         self.cell_var = tk.StringVar()
-        self.cell_combo = ttk.Combobox(layout_box, textvariable=self.cell_var, state="readonly")
-        self.cell_combo.pack(fill="x")
+        self.cell_combo = ttk.Combobox(row, textvariable=self.cell_var, state="readonly")
+        self.cell_combo.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self.cell_combo.bind("<<ComboboxSelected>>", lambda _event: self.change_cell())
-        self.file_label = ttk.Label(layout_box, text="No file", wraplength=310)
-        self.file_label.pack(anchor="w", pady=(7, 0))
+        self.file_label = ttk.Label(box, text="No GDS loaded", wraplength=350)
+        self.file_label.pack(anchor="w", pady=(5, 0))
 
-        model_box = ttk.LabelFrame(controls, text="2. Electrical model", padding=8)
-        model_box.pack(fill="x", pady=(0, 8))
-        self.electrical_mode = tk.StringVar(value="Lumped resistor network")
-        self.electrical_mode_combo = ttk.Combobox(
-            model_box, textvariable=self.electrical_mode, state="readonly",
-            values=("Lumped resistor network", "Distributed GDS sheet"),
-        )
-        self.electrical_mode_combo.pack(fill="x")
-        self.electrical_mode_combo.bind("<<ComboboxSelected>>", lambda _event: self.draw_layout())
-        ttk.Label(
-            model_box,
-            text="Lumped mode solves named terminal resistors and meshes only the heater rectangle.",
-            wraplength=310,
-        ).pack(anchor="w", pady=(5, 0))
+        box = self._section(controls, "2. Layer roles (thermal stack)")
+        self.layer_tree = self._tree(box, (("layer", "Layer", 80), ("role", "Role", 60), ("material", "Material", 105),
+                                           ("rs", "Rs Ω/sq", 55), ("t", "t µm", 40)), height=6)
+        self.layer_tree.bind("<Double-1>", lambda _event: self.edit_layer())
+        self._buttons(box, ("Edit role/material...", self.edit_layer))
+        self.background_button = ttk.Button(box, command=self.edit_background)
+        self.background_button.pack(fill="x", pady=(5, 0))
+        self.show_ignored = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Draw small ignored layers", variable=self.show_ignored,
+                        command=self.draw_layout).pack(anchor="w", pady=(4, 0))
 
-        lumped_box = ttk.LabelFrame(controls, text="3a. Lumped network and heater", padding=8)
-        lumped_box.pack(fill="x", pady=(0, 8))
-        ttk.Button(lumped_box, text="Pick heater polygon from GDS", command=self.start_heater_pick).pack(fill="x")
-        self.heater_x = self._entry_row(lumped_box, "Heater centre x (GDS)", "")
-        self.heater_y = self._entry_row(lumped_box, "Heater centre y (GDS)", "")
-        self.heater_length = self._entry_row(lumped_box, "Heater length x (GDS)", "")
-        self.heater_width = self._entry_row(lumped_box, "Heater width y (GDS)", "")
-        heater_buttons = ttk.Frame(lumped_box)
-        heater_buttons.pack(fill="x", pady=(5, 5))
-        self.heater_material_button = ttk.Button(
-            heater_buttons, text="Heater material: Titanium nitride", command=self.edit_heater_material)
-        self.heater_material_button.pack(side="left", expand=True, fill="x")
-        ttk.Button(heater_buttons, text="Estimate R", command=self.estimate_heater_resistance).pack(
-            side="left", padx=(6, 0))
+        box = self._section(controls, "3. Heaters (click contact A, then B)")
+        self.heater_tree = self._tree(box, (("name", "Heater", 80), ("r", "R (Ω)", 70), ("a", "A", 90),
+                                            ("b", "B", 90)), height=5)
+        self.heater_tree.bind("<Double-1>", lambda _event: self.rename_heater())
+        self._buttons(box, ("Add by clicking", self.start_heater_pick))
+        self._buttons(box, ("Rename...", self.rename_heater), ("Remove", self.remove_heater),
+                      ("Zoom", self.zoom_heater))
+        self.electrical_grid = self._entry_row(box, "Heater mesh (µm, or auto)", DEFAULT_SETTINGS["electrical_grid_um"])
+        self.contact_um = self._entry_row(box, "Contact diameter (µm)", DEFAULT_SETTINGS["contact_um"])
+        ttk.Label(box, wraplength=350, text="A contact is the heater/routing overlap under the click, or the heater "
+                  "metal within the contact diameter. Only the heater is meshed electrically.").pack(anchor="w")
 
-        self.source_node = self._entry_row(lumped_box, "Voltage terminal", "VIN")
-        self.ground_node = self._entry_row(lumped_box, "Ground terminal", "GND")
-        self.heater_name = self._entry_row(lumped_box, "Heater element name", "heater")
-        self.heater_node_a = self._entry_row(lumped_box, "Heater terminal A", "H+")
-        self.heater_node_b = self._entry_row(lumped_box, "Heater terminal B", "H-")
-        self.heater_resistance = self._entry_row(lumped_box, "Heater resistance (ohm)", "100")
-        ttk.Label(lumped_box, text="External lumped resistors").pack(anchor="w", pady=(6, 2))
-        self.resistor_tree = ttk.Treeview(
-            lumped_box, columns=("a", "b", "ohm"), show="tree headings", height=4, selectmode="browse")
-        self.resistor_tree.heading("#0", text="Name")
-        self.resistor_tree.heading("a", text="Terminal A")
-        self.resistor_tree.heading("b", text="Terminal B")
-        self.resistor_tree.heading("ohm", text="Ohm")
-        self.resistor_tree.column("#0", width=90)
-        self.resistor_tree.column("a", width=65)
-        self.resistor_tree.column("b", width=65)
-        self.resistor_tree.column("ohm", width=55)
-        self.resistor_tree.pack(fill="x")
+        box = self._section(controls, "4. Lumped circuit (drawn on the layout)")
+        ttk.Label(box, text="Pads: Drive = voltage channel, Ground = 0 V, Node = junction").pack(anchor="w")
+        self.pad_tree = self._tree(box, (("name", "Pad", 70), ("kind", "Kind", 55), ("drive", "Waveform", 190)),
+                                   height=6, selectmode="extended")
+        self.pad_tree.bind("<Double-1>", lambda _event: self.edit_pad())
+        self._buttons(box, ("Add pad (click)", self.start_pad_pick), ("Edit...", self.edit_pad),
+                      ("Remove", self.remove_pads))
+        self._buttons(box, ("Set waveform of selected...", self.edit_selected_waveforms))
+        ttk.Label(box, text="Resistors").pack(anchor="w", pady=(8, 0))
+        self.resistor_tree = self._tree(box, (("name", "Name", 95), ("a", "Node A", 80), ("b", "Node B", 80),
+                                              ("ohm", "Ω", 60)), height=6, selectmode="extended")
         self.resistor_tree.bind("<Double-1>", lambda _event: self.edit_resistor())
-        resistor_buttons = ttk.Frame(lumped_box)
-        resistor_buttons.pack(fill="x", pady=(5, 0))
-        ttk.Button(resistor_buttons, text="Add", command=self.add_resistor).pack(side="left", expand=True, fill="x")
-        ttk.Button(resistor_buttons, text="Edit", command=self.edit_resistor).pack(
-            side="left", expand=True, fill="x", padx=4)
-        ttk.Button(resistor_buttons, text="Remove", command=self.remove_resistor).pack(
-            side="left", expand=True, fill="x")
-        self.refresh_resistors()
+        self.show_resistor_labels = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Show resistor values on the layout", variable=self.show_resistor_labels,
+                        command=self.draw_layout).pack(anchor="w", pady=(4, 0))
+        self._buttons(box, ("Add (click 2 nodes)", self.start_resistor_pick), ("Edit...", self.edit_resistor),
+                      ("Remove", self.remove_resistors))
 
-        material_box = ttk.LabelFrame(controls, text="3b. Distributed-sheet layer materials", padding=8)
-        material_box.pack(fill="x", pady=(0, 8))
-        self.layer_tree = ttk.Treeview(material_box, columns=("material", "sigma", "thickness"),
-                                       show="tree headings", height=7, selectmode="browse")
-        self.layer_tree.heading("#0", text="Layer/datatype")
-        self.layer_tree.heading("material", text="Material")
-        self.layer_tree.heading("sigma", text="sigma (S/m)")
-        self.layer_tree.heading("thickness", text="t (um)")
-        self.layer_tree.column("#0", width=95, stretch=False)
-        self.layer_tree.column("material", width=100)
-        self.layer_tree.column("sigma", width=78, stretch=False)
-        self.layer_tree.column("thickness", width=55, stretch=False)
-        self.layer_tree.pack(fill="x")
-        self.layer_tree.bind("<Double-1>", lambda _event: self.edit_material())
-        buttons = ttk.Frame(material_box)
-        buttons.pack(fill="x", pady=(6, 0))
-        ttk.Button(buttons, text="Edit selected...", command=self.edit_material).pack(
-            side="left", expand=True, fill="x")
-        ttk.Button(buttons, text="Disable", command=self.disable_material).pack(side="left", padx=(6, 0))
-        self.background_button = ttk.Button(material_box, text="Background: Silicon dioxide",
-                                            command=self.edit_background)
-        self.background_button.pack(fill="x", pady=(6, 0))
+        box = self._section(controls, "5. Thermal boundary and transient")
+        settings = DEFAULT_SETTINGS
+        self.domain_label = ttk.Label(box, text="", wraplength=350)
+        self.domain_label.pack(anchor="w")
+        self._buttons(box, ("Draw boundary (2 corners)", self.start_domain_pick), ("Clear", self.clear_domain))
+        self.thermal_grid = self._entry_row(box, "Thermal grid (µm)", settings["thermal_grid_um"])
+        self.margin_um = self._entry_row(box, "Margin if no boundary (µm)", settings["margin_um"])
+        self.total_us = self._entry_row(box, "Total time (µs)", settings["total_us"])
+        self.step_us = self._entry_row(box, "Time step (µs)", settings["step_us"])
+        self.ambient_c = self._entry_row(box, "Ambient (°C)", settings["ambient_c"])
+        self.substrate_h = self._entry_row(box, "Substrate h (W/m² K)", settings["substrate_h"])
+        self.frame_count = self._entry_row(box, "Map frames kept", settings["frames"])
+        self.start_steady = tk.BooleanVar(value=settings["start_steady"])
+        ttk.Checkbutton(box, text="Start from the steady state of the t = 0 drive",
+                        variable=self.start_steady).pack(anchor="w", pady=(4, 0))
+        ttk.Label(box, wraplength=350, text="Substrate h models the vertical loss, ≈ k/t of the oxide under the "
+                  "heater (1.4 W/m K / 2 µm ≈ 7e5). Calibrate it against a measured heater response.").pack(anchor="w")
 
-        grid_box = ttk.LabelFrame(controls, text="4. Mesh and distributed-sheet contacts", padding=8)
-        grid_box.pack(fill="x", pady=(0, 8))
-        self.grid_um = self._entry_row(grid_box, "Grid size (um)", "2.0")
-        self.margin_um = self._entry_row(grid_box, "Margin (um)", "10.0")
-        self.contact_um = self._entry_row(grid_box, "Contact diameter (um)", "20.0")
-        ttk.Label(grid_box, text="Select a button, then click the contact position in Layout.", wraplength=305).pack(
-            anchor="w", pady=(5, 5))
-        pad_buttons = ttk.Frame(grid_box)
-        pad_buttons.pack(fill="x")
-        ttk.Button(pad_buttons, text="Pick driven pad", command=lambda: self.start_pick("source")).pack(
-            side="left", expand=True, fill="x")
-        ttk.Button(pad_buttons, text="Pick ground pad", command=lambda: self.start_pick("ground")).pack(
-            side="left", expand=True, fill="x", padx=(6, 0))
-        self.source_label = ttk.Label(grid_box, text="Driven: not selected")
-        self.source_label.pack(anchor="w", pady=(6, 0))
-        self.ground_label = ttk.Label(grid_box, text="Ground: not selected")
-        self.ground_label.pack(anchor="w")
-
-        pulse_box = ttk.LabelFrame(controls, text="5. Voltage pulse and thermal boundary", padding=8)
-        pulse_box.pack(fill="x", pady=(0, 8))
-        self.voltage = self._entry_row(pulse_box, "Pulse voltage (V)", "1.0")
-        self.pulse_us = self._entry_row(pulse_box, "Pulse duration (us)", "100")
-        self.total_us = self._entry_row(pulse_box, "Total time (us)", "500")
-        self.step_us = self._entry_row(pulse_box, "Time step (us)", "2")
-        self.ambient_c = self._entry_row(pulse_box, "Ambient (C)", "20")
-        self.substrate_h = self._entry_row(pulse_box, "Substrate h (W/m2 K)", "100000")
-
-        probe_box = ttk.LabelFrame(controls, text="6. MZI arm temperature probes", padding=8)
-        probe_box.pack(fill="x", pady=(0, 8))
-        ttk.Label(
-            probe_box,
-            text="Select one or more MZIs. Traces are full-arm spatial means; ΔT = hot - cold.",
-            wraplength=310,
-        ).pack(anchor="w", pady=(0, 5))
-        self.probe_tree = ttk.Treeview(
-            probe_box, columns=("hot", "cold"), show="tree headings", height=6, selectmode="extended")
-        self.probe_tree.heading("#0", text="MZI")
-        self.probe_tree.heading("hot", text="Hot samples")
-        self.probe_tree.heading("cold", text="Cold samples")
-        self.probe_tree.column("#0", width=90)
-        self.probe_tree.column("hot", width=85)
-        self.probe_tree.column("cold", width=85)
-        self.probe_tree.pack(fill="x")
+        box = self._section(controls, "6. MZI arm probes")
+        self.probe_tree = self._tree(box, (("name", "MZI", 110), ("device", "Heater", 80)), height=6,
+                                     selectmode="extended")
         self.probe_tree.bind("<<TreeviewSelect>>", lambda _event: self.draw_layout())
-        probe_buttons = ttk.Frame(probe_box)
-        probe_buttons.pack(fill="x", pady=(5, 0))
-        ttk.Button(probe_buttons, text="Select all", command=self.select_all_probes).pack(
-            side="left", expand=True, fill="x")
-        ttk.Button(probe_buttons, text="Clear", command=self.clear_probes).pack(
-            side="left", expand=True, fill="x", padx=(5, 0))
+        self._buttons(box, ("Select all", self.select_all_probes), ("Clear", self.clear_probes))
         self.load_benes_arm_probes()
 
-        self.run_button = ttk.Button(controls, text="Run electro-thermal simulation", style="Accent.TButton",
+        self.run_button = ttk.Button(controls, text="Run transient", style="Accent.TButton",
                                      command=self.run_simulation)
-        self.run_button.pack(fill="x", pady=(0, 8))
+        self.run_button.pack(fill="x", pady=(0, 4))
+        self.cancel_button = ttk.Button(controls, text="Cancel", command=self._cancel.set, state="disabled")
+        self.cancel_button.pack(fill="x", pady=(0, 6))
         self.progress = ttk.Progressbar(controls, style="Activity.Horizontal.TProgressbar", maximum=100)
         self.progress.pack(fill="x")
 
@@ -255,15 +287,6 @@ class ThermalSimulatorApp(tk.Tk):
         self.summary_var = tk.StringVar()
         ttk.Label(status, textvariable=self.summary_var, foreground=ACCENT).pack(side="right")
 
-    @staticmethod
-    def _entry_row(parent, label: str, initial: str) -> tk.StringVar:
-        row = ttk.Frame(parent)
-        row.pack(fill="x", pady=2)
-        ttk.Label(row, text=label).pack(side="left")
-        variable = tk.StringVar(value=initial)
-        ttk.Entry(row, textvariable=variable, width=13).pack(side="right")
-        return variable
-
     def _build_plots(self):
         try:
             from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
@@ -272,631 +295,1015 @@ class ThermalSimulatorApp(tk.Tk):
             messagebox.showerror("Missing dependency", "The simulator needs matplotlib.\n\n"
                                  "python -m pip install matplotlib", parent=self)
             raise RuntimeError("matplotlib is required") from exc
-
-        self.plot_pages = {}
-        self.figures = {}
-        self.canvases = {}
-        for name in ("Layout", "Electrical", "Temperature"):
+        _style_matplotlib()
+        self.plot_pages, self.figures, self.canvases, self.toolbars = {}, {}, {}, {}
+        for name in ("Layout", "Temperature", "Electrical"):
             page = ttk.Frame(self.views)
             self.views.add(page, text=name)
-            figure = Figure(figsize=(7, 5), dpi=100, facecolor=BG, layout="constrained")
+            figure = Figure(figsize=(7, 5), dpi=100, layout="constrained")
             canvas = FigureCanvasTkAgg(figure, master=page)
             toolbar = NavigationToolbar2Tk(canvas, page, pack_toolbar=False)
             toolbar.pack(fill="x", side="bottom")
             canvas.get_tk_widget().pack(fill="both", expand=True)
-            self.plot_pages[name] = page
-            self.figures[name] = figure
-            self.canvases[name] = canvas
+            self.plot_pages[name], self.figures[name] = page, figure
+            self.canvases[name], self.toolbars[name] = canvas, toolbar
         self.canvases["Layout"].mpl_connect("button_press_event", self.on_layout_click)
-        self.time_var = tk.DoubleVar(value=0)
-        timeline = ttk.Frame(self.plot_pages["Temperature"], padding=(8, 4))
-        timeline.pack(fill="x", side="bottom")
-        self.play_button = ttk.Button(timeline, text="Play", command=self.toggle_temperature_playback)
-        self.play_button.pack(side="left")
-        self.time_scale = ttk.Scale(
-            timeline, variable=self.time_var, from_=0, to=0, command=self.show_temperature_frame)
-        self.time_scale.pack(fill="x", side="left", expand=True, padx=8)
-        self.frame_time_var = tk.StringVar(value="0 us")
-        ttk.Label(timeline, textvariable=self.frame_time_var, width=13, anchor="e").pack(side="right")
-        self._blank_plot("Layout", "Load a GDS file")
-        self._blank_plot("Electrical", "Run a simulation")
-        self._blank_plot("Temperature", "Run a simulation")
+        layout_bar = ttk.Frame(self.plot_pages["Layout"], padding=(8, 4))
+        layout_bar.pack(fill="x", side="top", before=self.canvases["Layout"].get_tk_widget())
+        ttk.Button(layout_bar, text="Fit layout", command=self.fit_layout).pack(side="left")
+        ttk.Button(layout_bar, text="Fit circuit", command=self.fit_circuit).pack(side="left", padx=(6, 0))
+        self.pick_label = ttk.Label(layout_bar, text="", foreground=ACCENT)
+        self.pick_label.pack(side="left", padx=(12, 0))
 
-    def _blank_plot(self, name: str, text: str):
+        self.time_var = tk.DoubleVar(value=0)
+        self.scales = []
+        for page in ("Temperature", "Electrical"):
+            timeline = ttk.Frame(self.plot_pages[page], padding=(8, 4))
+            timeline.pack(fill="x", side="bottom", before=self.toolbars[page])
+            if page == "Temperature":
+                self.play_button = ttk.Button(timeline, text="Play", command=self.toggle_playback)
+                self.play_button.pack(side="left")
+            scale = ttk.Scale(timeline, variable=self.time_var, from_=0, to=0, command=self.show_frame)
+            scale.pack(fill="x", side="left", expand=True, padx=8)
+            self.scales.append(scale)
+            label = ttk.Label(timeline, width=34, anchor="e")
+            label.pack(side="right")
+            label.configure(textvariable=self._frame_label_var())
+        self._blank("Layout", "Load a GDS file")
+        self._blank("Temperature", "Run a transient")
+        self._blank("Electrical", "Run a transient")
+
+    def _frame_label_var(self):
+        if not hasattr(self, "frame_time_var"):
+            self.frame_time_var = tk.StringVar(value="")
+        return self.frame_time_var
+
+    def _blank(self, name, text):
         figure = self.figures[name]
         figure.clear()
         axis = figure.add_subplot(111)
-        axis.set_facecolor(PANEL)
-        axis.text(0.5, 0.5, text, color=TEXT, ha="center", va="center", transform=axis.transAxes)
+        axis.text(0.5, 0.5, text, ha="center", va="center", transform=axis.transAxes)
         axis.set_axis_off()
         self.canvases[name].draw_idle()
 
-    def _set_status(self, text: str):
+    def _set_status(self, text):
         self.status_var.set(text)
-        self.update_idletasks()
 
+    # ------------------------------------------------------------- loading
     def load_dialog(self):
         path = filedialog.askopenfilename(parent=self, title="Load GDS layout",
                                           filetypes=(("GDSII layout", "*.gds *.gdsii"), ("All files", "*.*")))
         if path:
             self.load_path(Path(path))
 
-    def load_path(self, path: Path, cell_name: str | None = None):
+    def load_path(self, path: Path, cell: str | None = None, keep_project: bool = False) -> bool:
+        self._set_status(f"Loading {path.name}...")
+        self.update_idletasks()
         try:
-            layout, names = load_gds(path, cell_name)
+            layout, names = load_gds(path, cell or None)
         except Exception as exc:
             messagebox.showerror("Cannot load GDS", str(exc), parent=self)
-            return
-        self.layout, self.gds_path, self.cell_names = layout, path, names
+            self._set_status("GDS not loaded")
+            return False
+        self.layout, self.cell_names = layout, names
+        if not keep_project:
+            self.project = Project(layers=self.project.layers, background=self.project.background,
+                                   settings=self.project.settings)
+        self.project.gds_path, self.project.cell = str(path), layout.cell_name
+        for layer in layout.layers:
+            self.project.layers.setdefault(layer.key, LayerSetting("Ignore", None))
         self.cell_combo.configure(values=names)
         self.cell_var.set(layout.cell_name)
-        self.file_label.configure(text=str(path))
-        old = self.assignments
-        self.assignments = {layer.key: old.get(layer.key) for layer in layout.layers}
-        self.grid = None
-        self.source_polygon = self.ground_polygon = None
-        self.source_point = self.ground_point = None
-        self.heater_polygon = None
-        for variable in (self.heater_x, self.heater_y, self.heater_length, self.heater_width):
-            variable.set("")
-        self.source_label.configure(text="Driven: not selected")
-        self.ground_label.configure(text="Ground: not selected")
-        self.result = None
-        self.refresh_layers()
-        self.draw_layout()
+        self.file_label.configure(text=f"{path}  ·  unit {layout.unit_m:g} m")
+        self.solutions.clear()
+        self._clear_result()
+        self._fit_layout = True
+        self.refresh_all()
+        self.refresh_domain()
         self._set_status(f"Loaded {path.name}: {layout.cell_name}, {len(layout.layers)} layers")
+        return True
 
     def change_cell(self):
-        if self.gds_path is not None and self.cell_var.get():
-            self.load_path(self.gds_path, self.cell_var.get())
+        if self.project.gds_path and self.cell_var.get():
+            self.load_path(Path(self.project.gds_path), self.cell_var.get(), keep_project=True)
+
+    def open_setup(self):
+        path = filedialog.askopenfilename(parent=self, title="Open simulator setup",
+                                          filetypes=(("Simulator setup", "*.json"), ("All files", "*.*")))
+        if path:
+            self.open_setup_path(Path(path))
+
+    def open_setup_path(self, path: Path) -> bool:
+        try:
+            project = Project.from_json(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            messagebox.showerror("Cannot open setup", str(exc), parent=self)
+            return False
+        gds = Path(project.gds_path)
+        if not gds.is_absolute():
+            gds = (path.parent / gds).resolve()
+        if not gds.exists():
+            picked = filedialog.askopenfilename(parent=self, title=f"Locate {gds.name}",
+                                                filetypes=(("GDSII layout", "*.gds"), ("All files", "*.*")))
+            if not picked:
+                return False
+            gds = Path(picked)
+        self.project = project
+        self._apply_settings(project.settings)
+        if not self.load_path(gds, project.cell or None, keep_project=True):
+            return False
+        self.probe_tree.selection_set([p for p in project.probes if self.probe_tree.exists(p)])
+        self.solve_heaters(quiet=True)
+        self.fit_circuit()
+        return True
+
+    def save_setup(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Save simulator setup", defaultextension=".json",
+                                            initialfile="thermal_setup.json",
+                                            filetypes=(("Simulator setup", "*.json"), ("All files", "*.*")))
+        if path:
+            self.save_setup_path(Path(path))
+
+    def save_setup_path(self, path: Path):
+        self.project.settings = self._settings_dict(validate=False)
+        self.project.probes = list(self.probe_tree.selection())
+        path.write_text(self.project.to_json(), encoding="utf-8")
+        self._set_status(f"Saved {path}")
+
+    def _settings_dict(self, validate=True):
+        values = {
+            "thermal_grid_um": self.thermal_grid.get(), "margin_um": self.margin_um.get(),
+            "electrical_grid_um": self.electrical_grid.get(), "contact_um": self.contact_um.get(),
+            "total_us": self.total_us.get(), "step_us": self.step_us.get(), "ambient_c": self.ambient_c.get(),
+            "substrate_h": self.substrate_h.get(), "frames": self.frame_count.get(),
+            "start_steady": bool(self.start_steady.get()),
+            "domain": self.project.settings.get("domain"),
+        }
+        if validate:
+            labels = {"thermal_grid_um": "Thermal grid", "margin_um": "Margin", "contact_um": "Contact diameter",
+                      "total_us": "Total time", "step_us": "Time step", "ambient_c": "Ambient",
+                      "substrate_h": "Substrate h", "frames": "Map frames"}
+            for key, label in labels.items():
+                values[key] = _number(tk.StringVar(value=values[key]), label)
+            values["frames"] = int(values["frames"])
+        return values
+
+    def _apply_settings(self, settings):
+        merged = dict(DEFAULT_SETTINGS)
+        merged.update(settings or {})
+        for key, variable in (("thermal_grid_um", self.thermal_grid), ("margin_um", self.margin_um),
+                              ("electrical_grid_um", self.electrical_grid), ("contact_um", self.contact_um),
+                              ("total_us", self.total_us), ("step_us", self.step_us),
+                              ("ambient_c", self.ambient_c), ("substrate_h", self.substrate_h),
+                              ("frames", self.frame_count)):
+            variable.set(str(merged[key]))
+        self.start_steady.set(bool(merged["start_steady"]))
+        self.refresh_domain()
+
+    # -------------------------------------------------------------- tables
+    def refresh_all(self):
+        self.refresh_layers()
+        self.refresh_heaters()
+        self.refresh_pads()
+        self.refresh_resistors()
+        self.draw_layout()
 
     def refresh_layers(self):
         self.layer_tree.delete(*self.layer_tree.get_children())
-        if self.layout is None:
-            return
-        for layer in self.layout.layers:
-            material = self.assignments.get(layer.key)
-            values = ("disabled", "-", "-") if material is None else (
-                material.name, f"{material.electrical_conductivity:.3g}", f"{material.thickness_um:g}")
-            self.layer_tree.insert("", "end", iid=f"{layer.key[0]}/{layer.key[1]}",
-                                   text=f"{layer.key[0]}/{layer.key[1]}", values=values)
+        for key, setting in sorted(self.project.layers.items()):
+            count = len(self.layout.layer(key).polygons) if self.layout and self.layout.has_layer(key) else 0
+            m = setting.material
+            values = (setting.role, "-" if m is None else m.name,
+                      "-" if m is None or not np.isfinite(m.sheet_resistance) else f"{m.sheet_resistance:.4g}",
+                      "-" if m is None else f"{m.thickness_um:g}")
+            self.layer_tree.insert("", "end", iid=key_text(key), text=f"{key_text(key)} ({count})", values=values)
+        b = self.project.background
+        self.background_button.configure(
+            text=f"Background film: {b.name}, {b.thickness_um:g} µm, k {b.thermal_conductivity:g} W/m K")
+
+    def refresh_heaters(self):
+        self.heater_tree.delete(*self.heater_tree.get_children())
+        for heater in self.project.heaters:
+            solution = self.solutions.get(heater.name)
+            self.heater_tree.insert("", "end", iid=heater.name, text=heater.name, values=(
+                "-" if solution is None else f"{solution.resistance_ohm:.5g}",
+                f"{heater.point_a[0]:.1f}, {heater.point_a[1]:.1f}",
+                f"{heater.point_b[0]:.1f}, {heater.point_b[1]:.1f}"))
+
+    def refresh_pads(self):
+        selected = self.pad_tree.selection()
+        self.pad_tree.delete(*self.pad_tree.get_children())
+        for pad in self.project.pads:
+            drive = pad.waveform.describe() if pad.kind == "Drive" else ("0 V" if pad.kind == "Ground" else "-")
+            if pad.kind == "Drive" and pad.waveform.kind == "temperature":
+                drive += f" ({pad.heater})"
+            self.pad_tree.insert("", "end", iid=pad.name, text=pad.name, values=(pad.kind, drive))
+        self.pad_tree.selection_set([s for s in selected if self.pad_tree.exists(s)])
+
+    def refresh_resistors(self):
+        self.resistor_tree.delete(*self.resistor_tree.get_children())
+        for resistor in self.project.resistors:
+            self.resistor_tree.insert("", "end", iid=resistor.name, text=resistor.name, values=(
+                resistor.node_a, resistor.node_b, f"{resistor.resistance_ohm:.5g}"))
 
     def load_benes_arm_probes(self):
-        """Load the twelve arm centre lines mapped from the project's Beneš GDS."""
-
         from benes.core.chip_geometry import MZIS
 
-        self.arm_probes = {
-            mzi.name: ArmProbe(mzi.name, mzi.arm_path("hot"), mzi.arm_path("cold")) for mzi in MZIS
-        }
-        self.probe_tree.delete(*self.probe_tree.get_children())
-        for name, probe in self.arm_probes.items():
-            self.probe_tree.insert(
-                "", "end", iid=name, text=name,
-                values=(len(probe.hot_points), len(probe.cold_points)),
-            )
+        self.arm_probes = {m.name: ArmProbe(m.name, m.arm_path("hot"), m.arm_path("cold")) for m in MZIS}
+        self.probe_devices = {m.name: m.device for m in MZIS}
+        for name in self.arm_probes:
+            self.probe_tree.insert("", "end", iid=name, text=name, values=(self.probe_devices[name],))
 
-    def selected_arm_probes(self) -> tuple[ArmProbe, ...]:
+    def selected_probes(self):
         return tuple(self.arm_probes[name] for name in self.probe_tree.selection())
 
     def select_all_probes(self):
         self.probe_tree.selection_set(self.probe_tree.get_children())
-        self.draw_layout()
 
     def clear_probes(self):
         self.probe_tree.selection_remove(self.probe_tree.selection())
-        self.draw_layout()
 
-    def _selected_layer(self):
+    # -------------------------------------------------------------- layers
+    def edit_layer(self):
         selection = self.layer_tree.selection()
         if not selection:
             messagebox.showinfo("Select a layer", "Select a layer in the table first.", parent=self)
-            return None
-        layer, datatype = selection[0].split("/")
-        return int(layer), int(datatype)
-
-    def edit_material(self):
-        key = self._selected_layer()
-        if key is None:
             return
-        initial = self.assignments.get(key) or MATERIAL_PRESETS["Titanium nitride"]
-        dialog = MaterialDialog(self, initial, allow_disable=True, title=f"Material for layer {key[0]}/{key[1]}")
+        key = tuple(map(int, selection[0].split("/")))
+        dialog = LayerDialog(self, key, self.project.layers.get(key, LayerSetting()))
         self.wait_window(dialog)
-        if dialog.accepted:
-            self.assignments[key] = dialog.material
-            self._invalidate_grid()
-            self.refresh_layers()
-            self.draw_layout()
+        if dialog.setting is not None:
+            self.set_layer(key, dialog.setting)
 
-    def disable_material(self):
-        key = self._selected_layer()
-        if key is not None:
-            self.assignments[key] = None
-            self._invalidate_grid()
-            self.refresh_layers()
-            self.draw_layout()
+    def set_layer(self, key, setting: LayerSetting):
+        self.project.layers[key] = setting
+        self._model_changed()
+        self.refresh_layers()
+        self.solve_heaters(quiet=True)
 
     def edit_background(self):
-        dialog = MaterialDialog(self, self.background, allow_disable=False, title="Background material")
+        dialog = LayerDialog(self, None, LayerSetting("Passive", self.project.background), background=True)
         self.wait_window(dialog)
-        if dialog.accepted and dialog.material is not None:
-            self.background = dialog.material
-            self.background_button.configure(text=f"Background: {self.background.name}")
-            self._invalidate_grid()
+        if dialog.setting is not None:
+            self.project.background = dialog.setting.material
+            self._model_changed(heaters=False)
+            self.refresh_layers()
 
-    def edit_heater_material(self):
-        dialog = MaterialDialog(self, self.heater_material, allow_disable=False, title="Heater material")
+    def _model_changed(self, heaters=True):
+        if heaters:
+            self.solutions.clear()
+            self.refresh_heaters()
+        self._clear_result()
+
+    # ------------------------------------------------------------- heaters
+    def _require_layout(self):
+        if self.layout is None:
+            messagebox.showinfo("Load a layout", "Load a GDS file first.", parent=self)
+            return False
+        return True
+
+    def _heater_settings(self):
+        text = self.electrical_grid.get().strip().lower()
+        grid = None if text in ("", "auto") else _number(self.electrical_grid, "Heater mesh")
+        return grid, _number(self.contact_um, "Contact diameter")
+
+    def solve_heater(self, heater: Heater) -> HeaterSolution:
+        grid, contact = self._heater_settings()
+        solution = extract_heater(self.layout, heater, self.project.layers, grid, contact)
+        self.solutions[heater.name] = solution
+        return solution
+
+    def solve_heaters(self, quiet=False) -> bool:
+        if self.layout is None:
+            return False
+        errors = []
+        for heater in self.project.heaters:
+            if heater.name in self.solutions:
+                continue
+            try:
+                self.solve_heater(heater)
+            except Exception as exc:
+                errors.append(f"{heater.name}: {exc}")
+        self.refresh_heaters()
+        self.draw_layout()
+        if errors:
+            if quiet:
+                self._set_status(f"{len(errors)} heater(s) not solved: {errors[0]}")
+            else:
+                messagebox.showerror("Heater extraction failed", "\n".join(errors[:12]), parent=self)
+            return False
+        return True
+
+    def start_heater_pick(self):
+        if not self._require_layout():
+            return
+        if not any(s.role == "Heater" for s in self.project.layers.values()):
+            messagebox.showinfo("Heater layer", "Give the heater layer the Heater role first (section 2).", parent=self)
+            return
+        self._start_pick("heater_a", "Click heater contact A (Esc cancels)")
+
+    def _selected_heater(self):
+        selection = self.heater_tree.selection()
+        if not selection:
+            messagebox.showinfo("Select a heater", "Select a heater in the table first.", parent=self)
+            return None
+        return next(h for h in self.project.heaters if h.name == selection[0])
+
+    def rename_heater(self):
+        heater = self._selected_heater()
+        if heater is None:
+            return
+        name = _ask_string(self, "Rename heater", "Heater name", heater.name)
+        if not name or name == heater.name:
+            return
+        if ":" in name or name in self._used_names():
+            messagebox.showerror("Rename heater", f"{name!r} is already used or contains ':'.", parent=self)
+            return
+        renamed = dataclasses.replace(heater, name=name)
+        mapping = {heater.node_a: renamed.node_a, heater.node_b: renamed.node_b}
+        self.project.heaters = [renamed if h is heater else h for h in self.project.heaters]
+        self.project.resistors = [dataclasses.replace(r, node_a=mapping.get(r.node_a, r.node_a),
+                                                      node_b=mapping.get(r.node_b, r.node_b))
+                                  for r in self.project.resistors]
+        self.project.pads = [dataclasses.replace(p, heater=name if p.heater == heater.name else p.heater)
+                             for p in self.project.pads]
+        if heater.name in self.solutions:
+            solution = self.solutions.pop(heater.name)
+            solution.heater = renamed
+            self.solutions[name] = solution
+        self._clear_result()
+        self.refresh_all()
+
+    def remove_heater(self):
+        heater = self._selected_heater()
+        if heater is None:
+            return
+        used = [r.name for r in self.project.resistors
+                if {heater.node_a, heater.node_b} & {r.node_a, r.node_b}]
+        if used and not messagebox.askyesno(
+                "Remove heater", f"{len(used)} resistor(s) connect to {heater.name}. Remove them too?", parent=self):
+            return
+        self.project.heaters.remove(heater)
+        self.project.resistors = [r for r in self.project.resistors if r.name not in used]
+        self.solutions.pop(heater.name, None)
+        self._clear_result()
+        self.refresh_all()
+
+    def zoom_heater(self):
+        heater = self._selected_heater()
+        if heater is None or self.layout is None:
+            return
+        points = np.array((heater.point_a, heater.point_b))
+        self._zoom_to(points.min(axis=0), points.max(axis=0), self.layout.um(40))
+
+    # ----------------------------------------------------------- circuit
+    def start_pad_pick(self):
+        if self._require_layout():
+            self._start_pick("pad", "Click where the pad goes (Esc cancels)")
+
+    def start_resistor_pick(self):
+        if not self._require_layout():
+            return
+        if len(self.project.node_names()) < 2:
+            messagebox.showinfo("Need nodes", "Add pads or heaters first: a resistor joins two of their nodes.",
+                                parent=self)
+            return
+        self._start_pick("res_a", "Click the first node of the resistor (Esc cancels)")
+
+    def _selected_pads(self):
+        names = set(self.pad_tree.selection())
+        return [p for p in self.project.pads if p.name in names]
+
+    def edit_pad(self):
+        pads = self._selected_pads()
+        if not pads:
+            messagebox.showinfo("Select a pad", "Select a pad in the table first.", parent=self)
+            return
+        self._edit_pad(pads[0])
+
+    def _edit_pad(self, pad: Pad | None, position=None):
+        dialog = PadDialog(self, pad, position, [h.name for h in self.project.heaters],
+                           taken=self._used_names(exclude=pad.name if pad else None))
         self.wait_window(dialog)
-        if dialog.accepted and dialog.material is not None:
-            self.heater_material = dialog.material
-            self.heater_material_button.configure(text=f"Heater material: {self.heater_material.name}")
-            self._invalidate_grid()
+        if dialog.pad is not None:
+            self.put_pad(pad, dialog.pad)
 
-    def refresh_resistors(self):
-        self.resistor_tree.delete(*self.resistor_tree.get_children())
-        for index, resistor in enumerate(self.external_resistors):
-            self.resistor_tree.insert(
-                "", "end", iid=str(index), text=resistor.name,
-                values=(resistor.node_a, resistor.node_b, f"{resistor.resistance_ohm:g}"),
-            )
+    def put_pad(self, old: Pad | None, new: Pad):
+        if old is None:
+            self.project.pads.append(new)
+        else:
+            self.project.pads[self.project.pads.index(old)] = new
+            if new.name != old.name:
+                self.project.resistors = [dataclasses.replace(
+                    r, node_a=new.name if r.node_a == old.name else r.node_a,
+                    node_b=new.name if r.node_b == old.name else r.node_b) for r in self.project.resistors]
+        self._clear_result()
+        self.refresh_pads()
+        self.refresh_resistors()
+        self.draw_layout()
 
-    def add_resistor(self):
-        dialog = ResistorDialog(self, title="Add resistor")
+    def edit_selected_waveforms(self):
+        pads = [p for p in self._selected_pads() if p.kind == "Drive"]
+        if not pads:
+            messagebox.showinfo("Select drive pads", "Select one or more Drive pads first.", parent=self)
+            return
+        dialog = WaveformDialog(self, pads[0].waveform, f"Waveform of {len(pads)} drive pad(s)")
         self.wait_window(dialog)
-        if dialog.accepted:
-            self.external_resistors.append(dialog.resistor)
-            self.refresh_resistors()
+        if dialog.waveform is None:
+            return
+        if dialog.waveform.kind == "temperature" and any(not p.heater for p in pads):
+            messagebox.showerror("Temperature target", "Set the controlled heater of each pad first (Edit...).",
+                                 parent=self)
+            return
+        self.set_waveforms({p.name for p in pads}, dialog.waveform)
+
+    def set_waveforms(self, names, waveform: Waveform):
+        self.project.pads = [dataclasses.replace(p, waveform=waveform) if p.name in names else p
+                             for p in self.project.pads]
+        self._clear_result()
+        self.refresh_pads()
+
+    def remove_pads(self):
+        pads = self._selected_pads()
+        if not pads:
+            return
+        names = {p.name for p in pads}
+        used = [r.name for r in self.project.resistors if r.node_a in names or r.node_b in names]
+        if used and not messagebox.askyesno(
+                "Remove pads", f"{len(used)} resistor(s) connect to these pads. Remove them too?", parent=self):
+            return
+        self.project.pads = [p for p in self.project.pads if p.name not in names]
+        self.project.resistors = [r for r in self.project.resistors if r.name not in used]
+        self._clear_result()
+        self.refresh_pads()
+        self.refresh_resistors()
+        self.draw_layout()
+
+    def _used_names(self, exclude=None):
+        names = {p.name for p in self.project.pads} | {r.name for r in self.project.resistors}
+        names |= {h.name for h in self.project.heaters}
+        names |= set(self.project.node_names())
+        names.discard(exclude)
+        return names
 
     def edit_resistor(self):
         selection = self.resistor_tree.selection()
         if not selection:
-            messagebox.showinfo("Select a resistor", "Select an external resistor first.", parent=self)
+            messagebox.showinfo("Select a resistor", "Select a resistor in the table first.", parent=self)
             return
-        index = int(selection[0])
-        dialog = ResistorDialog(self, self.external_resistors[index], title="Edit resistor")
+        resistor = next(r for r in self.project.resistors if r.name == selection[0])
+        self._edit_resistor(resistor)
+
+    def _edit_resistor(self, resistor: Resistor | None, node_a=None, node_b=None):
+        default = resistor or Resistor(self._next_name("R"), node_a or "", node_b or "", 10.0)
+        dialog = ResistorDialog(self, default, self.project.node_names(),
+                                taken={r.name for r in self.project.resistors} - {default.name if resistor else ""})
         self.wait_window(dialog)
-        if dialog.accepted:
-            self.external_resistors[index] = dialog.resistor
-            self.refresh_resistors()
+        if dialog.resistor is not None:
+            self.put_resistor(resistor, dialog.resistor)
 
-    def remove_resistor(self):
-        selection = self.resistor_tree.selection()
-        if selection:
-            del self.external_resistors[int(selection[0])]
-            self.refresh_resistors()
+    def put_resistor(self, old: Resistor | None, new: Resistor):
+        if old is None:
+            self.project.resistors.append(new)
+        else:
+            self.project.resistors[self.project.resistors.index(old)] = new
+        self._clear_result()
+        self.refresh_resistors()
+        self.draw_layout()
 
-    def estimate_heater_resistance(self):
-        try:
-            x0, _y0, x1, _y1 = self._heater_rectangle()
-            width = float(self.heater_width.get()) * self.layout.unit_m
-            length = (x1 - x0) * self.layout.unit_m
-            material = self.heater_material
-            if material.electrical_conductivity <= 0:
-                raise ValueError("The heater material has zero electrical conductivity")
-            resistance = length / (
-                material.electrical_conductivity * material.thickness_um * 1e-6 * width)
-        except Exception as exc:
-            messagebox.showerror("Cannot estimate resistance", str(exc), parent=self)
+    def remove_resistors(self):
+        names = set(self.resistor_tree.selection())
+        if names:
+            self.project.resistors = [r for r in self.project.resistors if r.name not in names]
+            self._clear_result()
+            self.refresh_resistors()
+            self.draw_layout()
+
+    def _next_name(self, prefix):
+        used = self._used_names()
+        number = 1
+        while f"{prefix}{number}" in used:
+            number += 1
+        return f"{prefix}{number}"
+
+    def start_domain_pick(self):
+        if self._require_layout():
+            self._start_pick("domain_a", "Click the first corner of the thermal boundary (Esc cancels)")
+
+    def set_domain(self, box):
+        if box is not None:
+            x0, y0, x1, y1 = map(float, box)
+            box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+            if box[2] - box[0] <= 0 or box[3] - box[1] <= 0:
+                raise ValueError("The thermal boundary needs a non-zero width and height")
+        self.project.settings["domain"] = box
+        self._clear_result()
+        self.refresh_domain()
+        self.draw_layout()
+
+    def clear_domain(self):
+        self.set_domain(None)
+
+    def refresh_domain(self):
+        box = self.project.settings.get("domain")
+        if not box:
+            text = "No boundary drawn: the mesh covers the heaters and selected probes plus the margin."
+        else:
+            x0, y0, x1, y1 = box
+            text = f"Boundary x {x0:.1f} … {x1:.1f}, y {y0:.1f} … {y1:.1f}  ({x1 - x0:.0f} × {y1 - y0:.0f} GDS units)"
+            try:
+                cells = (x1 - x0) * (y1 - y0) / self.layout.um(float(self.thermal_grid.get())) ** 2
+                text += f", about {cells:,.0f} cells"
+            except (ValueError, AttributeError, ZeroDivisionError):
+                pass
+        self.domain_label.configure(text=text)
+
+    # ------------------------------------------------------------- picking
+    def _start_pick(self, mode, text):
+        self.pick_mode = mode
+        self.pick_label.configure(text=text)
+        self.views.select(self.plot_pages["Layout"])
+        self._set_status(text)
+
+    def cancel_pick(self):
+        self.pick_mode = None
+        self.pick_memory.clear()
+        self.pick_label.configure(text="")
+        self.draw_layout()
+
+    def nearest_node(self, x_pixel, y_pixel, pixels=18):
+        axis = self.layout_axis
+        best, best_distance = None, pixels
+        for node in self.project.node_names():
+            position = self.project.node_position(node)
+            if position is None:
+                continue
+            x, y = axis.transData.transform(position)
+            distance = np.hypot(x - x_pixel, y - y_pixel)
+            if distance < best_distance:
+                best, best_distance = node, distance
+        return best
+
+    def on_layout_click(self, event):
+        if (self.pick_mode is None or event.inaxes is None or event.xdata is None or
+                self.toolbars["Layout"].mode):
             return
-        self.heater_resistance.set(f"{resistance:.8g}")
-        self._set_status(f"Estimated rectangular heater resistance: {resistance:.6g} ohm")
+        self.handle_pick((float(event.xdata), float(event.ydata)), event.x, event.y)
 
-    def _invalidate_grid(self):
-        self.grid = None
-        self.result = None
+    def handle_pick(self, point, x_pixel=None, y_pixel=None):
+        mode = self.pick_mode
+        if mode == "heater_a":
+            self.pick_memory["a"] = point
+            self._start_pick("heater_b", "Click heater contact B (Esc cancels)")
+            self.draw_layout()
+            return
+        if mode == "heater_b":
+            point_a = self.pick_memory.pop("a")
+            self.cancel_pick()
+            name = _ask_string(self, "New heater", "Heater name", self._next_name("H"))
+            if name:
+                self.add_heater(Heater(name, point_a, point))
+            return
+        if mode == "pad":
+            self.cancel_pick()
+            self._edit_pad(None, point)
+            return
+        if mode == "domain_a":
+            self.pick_memory["corner"] = point
+            self._start_pick("domain_b", "Click the opposite corner of the thermal boundary (Esc cancels)")
+            self.draw_layout()
+            return
+        if mode == "domain_b":
+            corner = self.pick_memory.pop("corner")
+            self.cancel_pick()
+            try:
+                self.set_domain((*corner, *point))
+            except ValueError as exc:
+                messagebox.showerror("Thermal boundary", str(exc), parent=self)
+            return
+        if x_pixel is None:
+            x_pixel, y_pixel = self.layout_axis.transData.transform(point)
+        node = self.nearest_node(x_pixel, y_pixel)
+        if node is None:
+            self._set_status("No pad or heater contact there: click closer to one")
+            return
+        if mode == "res_a":
+            self.pick_memory["node"] = node
+            self._start_pick("res_b", f"From {node}: click the second node (Esc cancels)")
+            self.draw_layout()
+            return
+        first = self.pick_memory.pop("node")
+        self.cancel_pick()
+        if node == first:
+            self._set_status("A resistor needs two different nodes")
+            return
+        self._edit_resistor(None, first, node)
+
+    def add_heater(self, heater: Heater) -> bool:
+        if ":" in heater.name or heater.name in self._used_names():
+            messagebox.showerror("New heater", f"{heater.name!r} is already used or contains ':'.", parent=self)
+            return False
+        try:
+            solution = self.solve_heater(heater)
+        except Exception as exc:
+            messagebox.showerror("Heater extraction failed", str(exc), parent=self)
+            return False
+        self.project.heaters.append(heater)
+        self._clear_result()
+        self.refresh_heaters()
+        self.draw_layout()
+        self._set_status(f"{heater.name}: R = {solution.resistance_ohm:.5g} Ω between nodes "
+                         f"{heater.node_a} and {heater.node_b}")
+        return True
+
+    # -------------------------------------------------------------- layout
+    def _zoom_to(self, low, high, pad):
+        axis = self.layout_axis
+        if axis is None:
+            return
+        axis.set_xlim(low[0] - pad, high[0] + pad)
+        axis.set_ylim(low[1] - pad, high[1] + pad)
+        self.canvases["Layout"].draw_idle()
+
+    def fit_layout(self):
+        self._fit_layout = True
+        self.draw_layout()
+
+    def fit_circuit(self):
+        points = [self.project.node_position(n) for n in self.project.node_names()]
+        points = [p for p in points if p is not None]
+        domain = self.project.settings.get("domain")
+        if domain:
+            points += [tuple(domain[:2]), tuple(domain[2:])]
+        points = np.array(points)
+        if not len(points) or self.layout is None:
+            self.fit_layout()
+            return
+        self.draw_layout()
+        self._zoom_to(points.min(axis=0), points.max(axis=0), self.layout.um(60))
+
+    def _focus_box(self):
+        points = [self.project.node_position(n) for n in self.project.node_names()]
+        points = [p for p in points if p is not None]
+        for probe in self.selected_probes():
+            points.extend(map(tuple, probe.hot_points[[0, -1]]))
+            points.extend(map(tuple, probe.cold_points[[0, -1]]))
+        if not points:
+            return None
+        points = np.array(points)
+        pad = self.layout.um(FOCUS_PAD_UM)
+        return (*(points.min(axis=0) - pad), *(points.max(axis=0) + pad))
 
     def draw_layout(self):
-        if self.layout is None:
+        if not hasattr(self, "figures"):
             return
-        from matplotlib.patches import Polygon
+        if self.layout is None:
+            self._blank("Layout", "Load a GDS file")
+            self.layout_axis = None
+            return
+        from matplotlib.collections import PolyCollection
 
+        old = self.layout_axis
+        limits = None if self._fit_layout or old is None else (old.get_xlim(), old.get_ylim())
         figure = self.figures["Layout"]
         figure.clear()
         axis = figure.add_subplot(111)
-        axis.set_facecolor(PANEL)
-        cmap = __import__("matplotlib").colormaps["tab20"]
-        keys = [layer.key for layer in self.layout.layers]
-        for number, layer in enumerate(self.layout.layers):
-            enabled = (self.electrical_mode.get() == "Lumped resistor network" or
-                       self.assignments.get(layer.key) is not None)
-            color = cmap(number % 20)
-            for index, points in enumerate(layer.polygons):
-                selected = (layer.key, index) in (
-                    self.source_polygon, self.ground_polygon, self.heater_polygon)
-                if (layer.key, index) == self.heater_polygon:
-                    edge, width = ACCENT, 2.8
-                elif (layer.key, index) == self.source_polygon:
-                    edge, width = "#ff5b5b", 2.5
-                elif (layer.key, index) == self.ground_polygon:
-                    edge, width = "#55aaff", 2.5
-                else:
-                    edge, width = color, 0.7
-                axis.add_patch(Polygon(points, closed=True, facecolor=color,
-                                       alpha=0.55 if enabled else 0.08, edgecolor=edge, linewidth=width,
-                                       zorder=3 if selected else 1))
-        x0, y0, x1, y1 = self.layout.bounds
-        padx, pady = max((x1 - x0) * 0.03, 1e-9), max((y1 - y0) * 0.03, 1e-9)
-        axis.set_xlim(x0 - padx, x1 + padx)
-        axis.set_ylim(y0 - pady, y1 + pady)
-        axis.set_aspect("equal", adjustable="box")
-        axis.set_title(f"{self.layout.cell_name} — pick a heater or distributed contact", color=TEXT)
-        axis.set_xlabel("GDS x coordinate", color=TEXT)
-        axis.set_ylabel("GDS y coordinate", color=TEXT)
-        axis.tick_params(colors=TEXT)
-        for spine in axis.spines.values():
-            spine.set_color(TEXT)
-        if keys:
-            labels = [f"{key[0]}/{key[1]}" for key in keys]
-            axis.text(0.01, 0.01, "Layers: " + ", ".join(labels), transform=axis.transAxes,
-                      color=TEXT, fontsize=8, va="bottom")
-        if self.source_point is not None:
-            axis.scatter(*self.source_point, s=90, facecolors="none", edgecolors="#ff5b5b",
-                         linewidths=2.2, label="driven contact", zorder=5)
-        if self.ground_point is not None:
-            axis.scatter(*self.ground_point, s=90, facecolors="none", edgecolors="#55aaff",
-                         linewidths=2.2, label="ground contact", zorder=5)
-        for probe in self.selected_arm_probes():
-            axis.plot(probe.hot_points[:, 0], probe.hot_points[:, 1], color="#ff6b6b",
-                      linewidth=1.5, alpha=0.9, zorder=4)
-            axis.plot(probe.cold_points[:, 0], probe.cold_points[:, 1], color="#4dabf7",
-                      linewidth=1.5, alpha=0.9, zorder=4)
-            middle = probe.hot_points[len(probe.hot_points) // 2]
-            axis.text(middle[0], middle[1], probe.name, color=TEXT, fontsize=8, zorder=7)
-        if self.source_point is not None or self.ground_point is not None:
-            axis.legend(loc="upper right")
-        try:
-            hx0, hy0, hx1, hy1 = self._heater_rectangle()
-        except (ValueError, AttributeError):
-            pass
-        else:
+        self.layout_axis = axis
+        focus = self._focus_box()
+        skipped = []
+        for layer in self.layout.layers:
+            setting = self.project.layers.get(layer.key, LayerSetting())
+            ignored = setting.role == "Ignore"
+            if ignored and (not self.show_ignored.get() or len(layer.polygons) > SMALL_IGNORED_LAYER):
+                continue
+            indices = range(len(layer.polygons))
+            if len(layer.polygons) > LARGE_LAYER:
+                if focus is None:
+                    skipped.append(key_text(layer.key))
+                    continue
+                indices = layer.indices_in(focus)
+            color = ROLE_COLORS[setting.role]
+            axis.add_collection(PolyCollection(
+                [layer.polygons[i] for i in indices], closed=True, facecolor=color, edgecolor=color,
+                linewidths=0.4, alpha=0.12 if ignored else 0.45, zorder=1 if ignored else 2))
+        self._draw_circuit(axis)
+        for probe in self.selected_probes():
+            axis.plot(*probe.hot_points.T, color=HOT_COLOR, linewidth=1.1, alpha=0.8, zorder=3)
+            axis.plot(*probe.cold_points.T, color=COLD_COLOR, linewidth=1.1, alpha=0.8, zorder=3)
+        for key in ("a", "corner"):
+            if key in self.pick_memory:
+                axis.plot(*self.pick_memory[key], marker="x", color=ACCENT, markersize=10, zorder=9)
+        domain = self.project.settings.get("domain")
+        if domain:
             from matplotlib.patches import Rectangle
-            axis.add_patch(Rectangle(
-                (hx0, hy0), hx1 - hx0, hy1 - hy0, fill=False,
-                edgecolor=ACCENT, linewidth=2.2, linestyle="--", zorder=6,
-            ))
+
+            x0, y0, x1, y1 = domain
+            axis.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=ACCENT,
+                                     linestyle="--", linewidth=1.4, zorder=5))
+            axis.annotate("thermal boundary", (x0, y1), fontsize=7, color=ACCENT, xytext=(2, 3),
+                          textcoords="offset points", zorder=8)
+        if "node" in self.pick_memory:
+            position = self.project.node_position(self.pick_memory["node"])
+            if position:
+                axis.plot(*position, marker="o", markersize=14, markerfacecolor="none",
+                          markeredgecolor=ACCENT, zorder=9)
+        axis.set_aspect("equal", adjustable="box")
+        if limits is None:
+            x0, y0, x1, y1 = self.layout.bounds
+            if domain:  # the boundary may extend past the GDS; the background film fills it
+                x0, y0 = min(x0, domain[0]), min(y0, domain[1])
+                x1, y1 = max(x1, domain[2]), max(y1, domain[3])
+            padx, pady = (x1 - x0) * 0.02 + 1e-9, (y1 - y0) * 0.02 + 1e-9
+            axis.set_xlim(x0 - padx, x1 + padx)
+            axis.set_ylim(y0 - pady, y1 + pady)
+            self._fit_layout = False
+        else:
+            axis.set_xlim(*limits[0])
+            axis.set_ylim(*limits[1])
+        title = _plain(self.layout.cell_name)
+        if skipped:
+            title += f"  (layers {', '.join(skipped)} are drawn once the circuit has nodes)"
+        axis.set_title(title)
+        axis.set_xlabel("GDS x")
+        axis.set_ylabel("GDS y")
         self.canvases["Layout"].draw_idle()
 
-    def start_pick(self, mode: str):
-        if self.layout is None:
-            messagebox.showinfo("Load a layout", "Load a GDS file first.", parent=self)
-            return
-        conductive = [key for key, material in self.assignments.items()
-                      if material is not None and material.electrical_conductivity > 1e-12]
-        if not conductive:
-            messagebox.showinfo(
-                "Define a conductor", "Assign an electrically conductive material to at least one layer.", parent=self)
-            return
-        self.pick_mode = mode
-        self.views.select(self.plot_pages["Layout"])
-        self._set_status(f"Click the {'driven' if mode == 'source' else 'ground'} pad polygon")
-
-    def start_heater_pick(self):
-        if self.layout is None:
-            messagebox.showinfo("Load a layout", "Load a GDS file first.", parent=self)
-            return
-        self.pick_mode = "heater"
-        self.views.select(self.plot_pages["Layout"])
-        self._set_status("Click the GDS polygon to approximate as a rectangular heater")
-
-    def on_layout_click(self, event):
-        if self.pick_mode is None or event.xdata is None or event.ydata is None or self.layout is None:
-            return
-        candidates = []
-        for layer in self.layout.layers:
-            material = self.assignments.get(layer.key)
-            if self.pick_mode != "heater" and (
-                    material is None or material.electrical_conductivity <= 1e-12):
+    def _draw_circuit(self, axis):
+        symbol = self.layout.um(12)
+        for resistor in self.project.resistors:
+            a = self.project.node_position(resistor.node_a)
+            b = self.project.node_position(resistor.node_b)
+            if a is None or b is None:
                 continue
-            for index, points in enumerate(layer.polygons):
-                if _point_in_polygon(event.xdata, event.ydata, points):
-                    area = abs(np.dot(points[:, 0], np.roll(points[:, 1], 1)) -
-                               np.dot(points[:, 1], np.roll(points[:, 0], 1))) / 2
-                    candidates.append((area, (layer.key, index)))
-        if not candidates:
-            message = "No GDS polygon at that point" if self.pick_mode == "heater" else (
-                "No enabled conductive polygon at that point")
-            self._set_status(message)
-            return
-        key = min(candidates)[1]
-        selected_mode = self.pick_mode
-        if self.pick_mode == "heater":
-            self.heater_polygon = key
-            points = self.layout.layer(key[0]).polygons[key[1]]
-            x0, y0 = points.min(axis=0)
-            x1, y1 = points.max(axis=0)
-            self.heater_x.set(f"{(x0 + x1) / 2:.9g}")
-            self.heater_y.set(f"{(y0 + y1) / 2:.9g}")
-            self.heater_length.set(f"{x1 - x0:.9g}")
-            self.heater_width.set(f"{y1 - y0:.9g}")
-        elif self.pick_mode == "source":
-            self.source_polygon = key
-            self.source_point = (event.xdata, event.ydata)
-            self.source_label.configure(
-                text=f"Driven: {event.xdata:.4g}, {event.ydata:.4g} on layer {key[0][0]}/{key[0][1]}")
-        else:
-            self.ground_polygon = key
-            self.ground_point = (event.xdata, event.ydata)
-            self.ground_label.configure(
-                text=f"Ground: {event.xdata:.4g}, {event.ydata:.4g} on layer {key[0][0]}/{key[0][1]}")
-        self.pick_mode = None
-        self.draw_layout()
-        self._set_status("Heater rectangle selected" if selected_mode == "heater" else "Contact selected")
+            xs, ys = _resistor_path(np.array(a), np.array(b), symbol)
+            axis.plot(xs, ys, color=TEXT, linewidth=0.8, alpha=0.75, zorder=6)
+            if self.show_resistor_labels.get():
+                middle = (np.array(a) + np.array(b)) / 2
+                axis.annotate(f"{resistor.resistance_ohm:.4g} Ω", middle, fontsize=6, ha="center", va="bottom",
+                              color=TEXT, zorder=8, xytext=(0, 5), textcoords="offset points")
+        for heater in self.project.heaters:
+            solution = self.solutions.get(heater.name)
+            for label, point in (("A", heater.point_a), ("B", heater.point_b)):
+                axis.plot(*point, marker="o", color=ROLE_COLORS["Heater"], markeredgecolor="black",
+                          markersize=6, zorder=7)
+                axis.annotate(label, point, fontsize=7, xytext=(3, 3), textcoords="offset points",
+                              color=ROLE_COLORS["Heater"], zorder=8)
+            middle = (np.array(heater.point_a) + np.array(heater.point_b)) / 2
+            text = _plain(heater.name) if solution is None else f"{_plain(heater.name)}  {solution.resistance_ohm:.4g} Ω"
+            axis.annotate(text, middle, fontsize=8, ha="center", va="top", color=ROLE_COLORS["Heater"],
+                          xytext=(0, -5), textcoords="offset points", zorder=8)
+        for pad in self.project.pads:
+            color = PAD_COLORS.get(pad.kind, TEXT)
+            axis.plot(pad.x, pad.y, marker="s" if pad.kind != "Node" else "D", color=color,
+                      markeredgecolor="black", markersize=9 if pad.kind != "Node" else 6, zorder=7)
+            axis.annotate(_plain(pad.name), (pad.x, pad.y), fontsize=8, color=color, xytext=(6, 4),
+                          textcoords="offset points", zorder=8)
 
-    def _heater_rectangle(self):
-        if self.layout is None:
-            raise ValueError("Load a GDS layout first")
-        try:
-            x = float(self.heater_x.get())
-            y = float(self.heater_y.get())
-            length = float(self.heater_length.get())
-            width = float(self.heater_width.get())
-        except ValueError as exc:
-            raise ValueError("Enter the heater centre, length and width or pick a GDS polygon") from exc
-        if not all(np.isfinite((x, y, length, width))) or length <= 0 or width <= 0:
-            raise ValueError("Heater length and width must be positive")
-        return x - length / 2, y - width / 2, x + length / 2, y + width / 2
-
-    def _settings(self):
-        def number(variable, label):
-            try:
-                return float(variable.get())
-            except ValueError as exc:
-                raise ValueError(f"{label} must be a number") from exc
-
-        return {
-            "electrical_mode": self.electrical_mode.get(),
-            "grid_um": number(self.grid_um, "Grid size"),
-            "margin_um": number(self.margin_um, "Margin"),
-            "contact_um": number(self.contact_um, "Contact diameter"),
-            "voltage_v": number(self.voltage, "Pulse voltage"),
-            "pulse_s": number(self.pulse_us, "Pulse duration") * 1e-6,
-            "total_s": number(self.total_us, "Total time") * 1e-6,
-            "step_s": number(self.step_us, "Time step") * 1e-6,
-            "ambient_c": number(self.ambient_c, "Ambient"),
-            "substrate_h": number(self.substrate_h, "Substrate h"),
-        }
+    # ---------------------------------------------------------------- run
+    def _clear_result(self):
+        self.stop_playback()
+        self.result = None
+        self.summary_var.set("")
 
     def run_simulation(self):
-        if self._running:
+        if self._running or not self._require_layout():
             return
-        if self.layout is None:
-            messagebox.showinfo("Load a layout", "Load a GDS file first.", parent=self)
-            return
-        lumped = self.electrical_mode.get() == "Lumped resistor network"
-        if not lumped and (self.source_point is None or self.ground_point is None):
-            messagebox.showinfo(
-                "Select pads", "Select both a driven pad and a ground pad in the Layout view.", parent=self)
+        if not self.project.heaters:
+            messagebox.showinfo("No heaters", "Define at least one heater (section 3).", parent=self)
             return
         try:
-            settings = self._settings()
-            probes = self.selected_arm_probes()
-            if lumped:
-                heater = CircuitResistor(
-                    self.heater_name.get().strip(), self.heater_node_a.get().strip(),
-                    self.heater_node_b.get().strip(), float(self.heater_resistance.get()),
-                )
-                circuit = solve_lumped_circuit(
-                    (*self.external_resistors, heater), self.source_node.get(), self.ground_node.get(),
-                    settings["voltage_v"],
-                )
-                grid, heater_mask = build_heater_grid(
-                    self._heater_rectangle(), self.layout.unit_m, self.heater_material, self.background,
-                    settings["grid_um"], settings["margin_um"],
-                    include_points=tuple(
-                        points for probe in probes for points in (probe.hot_points, probe.cold_points)),
-                )
-                electrical = electrical_from_lumped(grid, heater_mask, circuit, heater.name)
-                source = ground = None
-                settings["heater_rectangle"] = list(self._heater_rectangle())
-                settings["lumped_resistors"] = [vars(resistor) for resistor in (*self.external_resistors, heater)]
-            else:
-                grid = build_grid(self.layout, self.assignments, settings["grid_um"], self.background,
-                                  settings["margin_um"])
-                source = grid.contact_mask(*self.source_point, settings["contact_um"])
-                ground = grid.contact_mask(*self.ground_point, settings["contact_um"])
-                electrical = None
-                xmin, xmax, ymin, ymax = grid.extent
-                for probe in probes:
-                    points = np.vstack((probe.hot_points, probe.cold_points))
-                    if (points[:, 0].min() < xmin or points[:, 0].max() > xmax or
-                            points[:, 1].min() < ymin or points[:, 1].max() > ymax):
-                        raise ValueError(
-                            f"MZI probe {probe.name} lies outside the GDS thermal domain; "
-                            "deselect it or increase the margin")
+            settings = self._settings_dict()
+            if not self.solve_heaters():
+                return
+            solutions = [self.solutions[h.name] for h in self.project.heaters]
+            circuit = CircuitNetwork([(s.heater, s.resistance_ohm) for s in solutions],
+                                     self.project.pads, self.project.resistors)
+            if not circuit.channels:
+                raise ValueError("Add at least one Drive pad with a waveform")
+            probes = self.selected_probes()
+            bounds = settings["domain"] or network_domain(solutions, probes, self.layout.um(settings["margin_um"]))
+            _check_inside(bounds, solutions, probes)
         except Exception as exc:
             messagebox.showerror("Invalid model", str(exc), parent=self)
             return
-        self.grid = grid
-        self.last_settings = dict(settings)
+        self.project.settings = settings
+        layers, background, layout = dict(self.project.layers), self.project.background, self.layout
+        heaters = list(self.project.heaters)
         self._running = True
+        self._cancel.clear()
         self.run_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
         self.progress.configure(value=0)
-        if lumped:
-            self._set_status(
-                f"Circuit solved instantly; integrating {grid.shape[1]} x {grid.shape[0]} heater mesh...")
-        else:
-            self._set_status(f"Solving {grid.shape[1]} x {grid.shape[0]} electrical mesh...")
+        note = f" ({len(circuit.floating)} unconnected element(s) ignored)" if circuit.floating else ""
+        self._set_status("Rasterising the thermal stack..." + note)
 
         def progress(done, total):
-            self.after(0, lambda: self.progress.configure(value=100 * done / total))
+            self.after(0, lambda: (self.progress.configure(value=100 * done / total),
+                                   self._set_status(f"Integrating step {done:,} / {total:,}...")))
 
         def worker():
             try:
-                solved_electrical = electrical or solve_electrical(
-                    grid, source, ground, settings["voltage_v"])
+                grid = build_thermal_grid(layout, layers, background, bounds, settings["thermal_grid_um"])
                 self.after(0, lambda: self._set_status(
-                    f"Electrical solution: {solved_electrical.resistance_ohm:.4g} ohm; "
-                    "integrating temperature..."))
-                result = simulate_pulse(
-                    grid, solved_electrical, settings["pulse_s"], settings["total_s"], settings["step_s"],
-                    settings["ambient_c"], settings["substrate_h"], progress=progress,
-                )
-                result.arm_traces = calculate_arm_traces(grid, result, probes)
-            except Exception as exc:
-                self.after(0, lambda error=exc: self._simulation_failed(error))
+                    f"Thermal grid {grid.shape[1]} x {grid.shape[0]}: factorising..."))
+                result = simulate_network(
+                    grid, solutions, circuit, settings["total_us"] * 1e-6, settings["step_us"] * 1e-6,
+                    settings["ambient_c"], settings["substrate_h"], probes, settings["frames"],
+                    settings["start_steady"], progress=progress, cancelled=self._cancel.is_set)
+            except SimulationCancelled:
+                self.after(0, lambda: self._finish_run(None, None, None, heaters, "Simulation cancelled"))
                 return
-            self.after(0, lambda: self._simulation_done(result))
+            except Exception as exc:
+                self.after(0, lambda error=exc: self._finish_run(None, None, None, heaters, error))
+                return
+            self.after(0, lambda: self._finish_run(result, grid, circuit, heaters, None))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _simulation_failed(self, exc: Exception):
+    def _finish_run(self, result, grid, circuit, heaters, error):
         self._running = False
         self.run_button.configure(state="normal")
-        self.progress.configure(value=0)
-        self._set_status("Simulation failed")
-        messagebox.showerror("Simulation failed", str(exc), parent=self)
-
-    def _simulation_done(self, result: SimulationResult):
-        self._running = False
-        self.result = result
-        self.run_button.configure(state="normal")
+        self.cancel_button.configure(state="disabled")
+        if error is not None:
+            self.progress.configure(value=0)
+            if isinstance(error, str):
+                self._set_status(error)
+            else:
+                self._set_status("Simulation failed")
+                messagebox.showerror("Simulation failed", str(error), parent=self)
+            return
+        self.result, self.result_grid, self.result_circuit = result, grid, circuit
+        self.result_heaters = heaters
         self.progress.configure(value=100)
-        e = result.electrical
-        power_label = "Pheater" if e.circuit is not None else "P"
+        hottest = int(np.argmax(result.heater_temperature_c.max(axis=1)))
         self.summary_var.set(
-            f"R {e.resistance_ohm:.4g} ohm  |  I {e.current_a * 1e3:.4g} mA  |  "
-            f"{power_label} {e.total_power_w * 1e3:.4g} mW  |  Tmax {result.peak_temperature_c:.3f} C")
-        self._set_status("Simulation complete")
-        self.draw_electrical()
+            f"Peak {result.peak_temperature_c:.2f} °C  |  hottest {result.heater_names[hottest]} "
+            f"{result.heater_temperature_c[hottest].max():.2f} °C  |  grid {grid.shape[1]}x{grid.shape[0]}")
+        notes = [f"{name} → {v:.4g} V" for name, v in result.temperature_voltages.items()]
+        self._set_status("Simulation complete" + ("; temperature targets: " + ", ".join(notes) if notes else ""))
         self.draw_temperature()
+        self.draw_electrical()
         self.views.select(self.plot_pages["Temperature"])
 
-    def draw_electrical(self):
-        if self.result is None or self.grid is None:
-            return
-        figure = self.figures["Electrical"]
-        figure.clear()
-        voltage_ax, power_ax = figure.subplots(1, 2)
-        extent = self.grid.extent
-        power_density = self.result.electrical.power_w / (self.grid.dx_m * self.grid.dy_m) / 1e6
-        power = power_ax.imshow(power_density, origin="lower", extent=extent, cmap="inferno", interpolation="nearest")
-        circuit = self.result.electrical.circuit
-        if circuit is None:
-            voltage = voltage_ax.imshow(
-                self.result.electrical.potential_v, origin="lower", extent=extent,
-                cmap="viridis", interpolation="nearest")
-            voltage_ax.set_title("Electrical potential (V)")
-            voltage_ax.set_aspect("equal", adjustable="box")
-            voltage_ax.set_xlabel("GDS x")
-            voltage_ax.set_ylabel("GDS y")
-            figure.colorbar(voltage, ax=voltage_ax, shrink=0.8)
-        else:
-            voltage_ax.set_axis_off()
-            voltage_ax.set_title("Lumped circuit solution")
-            lines = [
-                f"Supply: {circuit.source_node} = {circuit.voltage_v:.6g} V",
-                f"Return: {circuit.ground_node} = 0 V",
-                f"Equivalent R: {circuit.equivalent_resistance_ohm:.6g} ohm",
-                f"Supply current: {circuit.source_current_a * 1e3:.6g} mA",
-                "", "Node voltages:",
-            ]
-            lines.extend(f"  {node}: {value:.6g} V" for node, value in sorted(circuit.node_voltages_v.items()))
-            lines.extend(("", "Element current / power:"))
-            lines.extend(
-                f"  {name}: {circuit.currents_a[name] * 1e3:.6g} mA / {power_w * 1e3:.6g} mW"
-                for name, power_w in circuit.powers_w.items()
-            )
-            voltage_ax.text(0.02, 0.98, "\n".join(lines), va="top", ha="left", family="monospace",
-                            transform=voltage_ax.transAxes)
-        power_ax.set_title("Heater areal Joule power (W/mm2)")
-        figure.colorbar(power, ax=power_ax, shrink=0.8)
-        power_ax.set_aspect("equal", adjustable="box")
-        power_ax.set_xlabel("GDS x")
-        power_ax.set_ylabel("GDS y")
-        self.canvases["Electrical"].draw_idle()
+    # ------------------------------------------------------------ results
+    def _step_index(self, frame_index):
+        t = self.result.frame_times_s[frame_index]
+        return int(np.argmin(np.abs(self.result.times_s - t)))
 
     def draw_temperature(self):
-        if self.result is None or self.grid is None:
+        result, grid = self.result, self.result_grid
+        if result is None:
             return
-        self.stop_temperature_playback()
+        self.stop_playback()
         figure = self.figures["Temperature"]
         figure.clear()
-        layout = figure.add_gridspec(2, 2, width_ratios=(1.15, 1.0))
+        layout = figure.add_gridspec(3, 2, width_ratios=(1.25, 1.0))
         map_ax = figure.add_subplot(layout[:, 0])
-        arm_ax = figure.add_subplot(layout[0, 1])
-        differential_ax = figure.add_subplot(layout[1, 1], sharex=arm_ax)
+        heater_ax = figure.add_subplot(layout[0, 1])
+        arm_ax = figure.add_subplot(layout[1, 1], sharex=heater_ax)
+        drive_ax = figure.add_subplot(layout[2, 1], sharex=heater_ax)
         self._temperature_image = map_ax.imshow(
-            self.result.temperature_c[0], origin="lower", extent=self.grid.extent, cmap="inferno",
-            interpolation="nearest", vmin=self.result.ambient_c, vmax=max(self.result.peak_temperature_c,
-                                                                          self.result.ambient_c + 1e-9))
-        self._temperature_axis = map_ax
-        figure.colorbar(self._temperature_image, ax=map_ax, label="Temperature (C)", shrink=0.8)
-        for probe in self.selected_arm_probes():
-            map_ax.plot(probe.hot_points[:, 0], probe.hot_points[:, 1], color="#ff6b6b", linewidth=1.2)
-            map_ax.plot(probe.cold_points[:, 0], probe.cold_points[:, 1], color="#4dabf7", linewidth=1.2)
-        time_us = self.result.times_s * 1e6
-        arm_ax.plot(time_us, self.result.max_temperature_c, color="#777777", linestyle="--", label="domain max")
-        colors = __import__("matplotlib").colormaps["tab10"]
-        for number, (name, trace) in enumerate(self.result.arm_traces.items()):
-            color = colors(number % 10)
-            arm_ax.plot(time_us, trace.hot_temperature_c, color=color, label=f"{name} hot")
-            arm_ax.plot(time_us, trace.cold_temperature_c, color=color, linestyle=":", label=f"{name} cold")
-            differential_ax.plot(time_us, trace.differential_temperature_c, color=color, label=name)
-        for axis in (arm_ax, differential_ax):
-            axis.axvspan(0, self.result.pulse_duration_s * 1e6, color="#ffbe69", alpha=0.15)
-            axis.grid(alpha=0.25)
-        self._time_markers = (
-            arm_ax.axvline(0, color="#78b9ff", linewidth=1),
-            differential_ax.axvline(0, color="#78b9ff", linewidth=1),
-        )
-        arm_ax.set_ylabel("Full-arm mean T (C)")
-        arm_ax.set_title("Absolute arm temperatures")
-        differential_ax.set_xlabel("Time (us)")
-        differential_ax.set_ylabel("Hot - cold (C)")
-        differential_ax.set_title("Differential arm temperature")
-        arm_ax.legend(fontsize=7, ncol=2, loc="best")
-        if self.result.arm_traces:
-            differential_ax.legend(fontsize=7, ncol=2, loc="best")
-        else:
-            differential_ax.text(
-                0.5, 0.5, "Select one or more MZI probes and run again",
-                ha="center", va="center", transform=differential_ax.transAxes)
+            result.frames[0], origin="lower", extent=grid.extent, cmap="inferno", interpolation="nearest",
+            vmin=result.ambient_c, vmax=max(result.peak_temperature_c, result.ambient_c + 1e-6))
+        figure.colorbar(self._temperature_image, ax=map_ax, label="Temperature (°C)", shrink=0.7)
+        for heater in self.result_heaters:
+            map_ax.plot(*np.array((heater.point_a, heater.point_b)).T, color="#9be7ff", linewidth=0.6, alpha=0.6)
+        for probe_name in result.arm_traces:
+            probe = self.arm_probes[probe_name]
+            map_ax.plot(*probe.hot_points.T, color=HOT_COLOR, linewidth=0.8, alpha=0.7)
+            map_ax.plot(*probe.cold_points.T, color=COLD_COLOR, linewidth=0.8, alpha=0.7)
         map_ax.set_aspect("equal", adjustable="box")
         map_ax.set_xlabel("GDS x")
         map_ax.set_ylabel("GDS y")
-        self.time_scale.configure(from_=0, to=max(0, len(self.result.times_s) - 1))
-        self.time_var.set(0)
-        self.show_temperature_frame(0)
-        self.canvases["Temperature"].draw_idle()
+        self._temperature_axis = map_ax
 
-    def show_temperature_frame(self, value):
-        if self.result is None or self._temperature_image is None:
+        time_us = result.times_s * 1e6
+        colors = __import__("matplotlib").colormaps["tab20"]
+        for k, name in enumerate(result.heater_names):
+            heater_ax.plot(time_us, result.heater_temperature_c[k], color=colors(k % 20), label=_plain(name), linewidth=1.2)
+        heater_ax.set_ylabel("Heater T (°C)")
+        heater_ax.set_title("Heater temperature (Joule-weighted mean)")
+        heater_ax.legend(fontsize=6, ncol=3, loc="upper left")
+        for number, (name, trace) in enumerate(result.arm_traces.items()):
+            arm_ax.plot(time_us, trace.differential_temperature_c, color=colors(number % 20),
+                        label=_plain(f"{name} ({self.probe_devices.get(name, '')})"))
+        arm_ax.set_ylabel("Hot − cold arm (K)")
+        arm_ax.set_title("MZI arm differential temperature")
+        if result.arm_traces:
+            arm_ax.legend(fontsize=6, ncol=3, loc="upper left")
+        else:
+            arm_ax.text(0.5, 0.5, "Select MZI probes (section 6) and run again", ha="center", va="center",
+                        transform=arm_ax.transAxes, fontsize=8)
+        for c, name in enumerate(result.channel_names):
+            drive_ax.step(time_us, result.channel_voltage_v[c], where="mid", label=_plain(name), linewidth=1.0,
+                          color=colors(c % 20))
+        drive_ax.set_ylabel("Channel (V)")
+        drive_ax.set_xlabel("Time (µs)")
+        drive_ax.legend(fontsize=6, ncol=3, loc="upper left")
+        for axis in (heater_ax, arm_ax, drive_ax):
+            axis.grid(alpha=0.25)
+        self._time_markers = tuple(axis.axvline(0, color=ACCENT, linewidth=0.9)
+                                   for axis in (heater_ax, arm_ax, drive_ax))
+        last = max(0, len(result.frame_times_s) - 1)
+        for scale in self.scales:
+            scale.configure(from_=0, to=last)
+        self.time_var.set(last)
+        self.show_frame(last)
+
+    def draw_electrical(self):
+        result = self.result
+        if result is None:
             return
-        index = min(len(self.result.times_s) - 1, max(0, int(round(float(value)))))
-        time_us = self.result.times_s[index] * 1e6
-        self._temperature_image.set_data(self.result.temperature_c[index])
-        self._temperature_axis.set_title(f"Temperature at {time_us:.4g} us")
-        self.frame_time_var.set(f"{time_us:.5g} us")
+        figure = self.figures["Electrical"]
+        figure.clear()
+        layout = figure.add_gridspec(2, 2, width_ratios=(1.0, 1.1))
+        text_ax = figure.add_subplot(layout[:, 0])
+        text_ax.set_axis_off()
+        power_ax = figure.add_subplot(layout[0, 1])
+        current_ax = figure.add_subplot(layout[1, 1], sharex=power_ax)
+        time_us = result.times_s * 1e6
+        colors = __import__("matplotlib").colormaps["tab20"]
+        for k, name in enumerate(result.heater_names):
+            power_ax.plot(time_us, result.heater_power_w[k] * 1e3, color=colors(k % 20), label=_plain(name))
+        power_ax.set_ylabel("Heater power (mW)")
+        power_ax.legend(fontsize=6, ncol=3, loc="upper left")
+        injected = self.result_circuit.laplacian @ (self.result_circuit.node_matrix @ result.channel_voltage_v)
+        for c, name in enumerate(result.channel_names):
+            current = injected[self.result_circuit.node_index[name]]
+            current_ax.plot(time_us, current * 1e3, color=colors(c % 20), label=_plain(name))
+        current_ax.set_ylabel("Channel current (mA)")
+        current_ax.set_xlabel("Time (µs)")
+        for axis in (power_ax, current_ax):
+            axis.grid(alpha=0.25)
+        self._electrical_text = text_ax.text(0.0, 1.0, "", va="top", ha="left", family="monospace", fontsize=7.5,
+                                             transform=text_ax.transAxes)
+        self._electrical_markers = tuple(axis.axvline(0, color=ACCENT, linewidth=0.9)
+                                         for axis in (power_ax, current_ax))
+        self.show_frame(self.time_var.get())
+
+    def circuit_text(self, step):
+        result, circuit = self.result, self.result_circuit
+        u = result.channel_voltage_v[:, step]
+        lines = [f"t = {result.times_s[step] * 1e6:.6g} µs", "", "Channel        V       I (mA)"]
+        for name, v, i in zip(result.channel_names, u, circuit.channel_currents(u)):
+            lines.append(f"{name:<10} {v:8.4g}  {i * 1e3:9.4g}")
+        lines += ["", "Heater      R (Ω)   P (mW)   T (°C)"]
+        for k, name in enumerate(result.heater_names):
+            lines.append(f"{name:<9} {circuit.heater_resistance[k]:8.4g} {result.heater_power_w[k, step] * 1e3:8.4g}"
+                         f" {result.heater_temperature_c[k, step]:8.4g}")
+        report = sorted((e for e in circuit.element_report(u) if not e["heater"]), key=lambda e: -e["power_w"])
+        if report:
+            lines += ["", "Resistors, top 15 by power", "(their heat is not in the thermal model)",
+                      "Name           I (mA)   P (mW)"]
+            for e in report[:15]:
+                lines.append(f"{e['name']:<13} {e['current_a'] * 1e3:8.4g} {e['power_w'] * 1e3:8.4g}")
+        if circuit.floating:
+            lines += ["", "Unconnected, ignored: " + ", ".join(circuit.floating[:8])]
+        return "\n".join(lines)
+
+    def show_frame(self, value):
+        result = self.result
+        if result is None or self._temperature_image is None:
+            return
+        index = min(len(result.frame_times_s) - 1, max(0, int(round(float(value)))))
+        time_us = result.frame_times_s[index] * 1e6
+        self._temperature_image.set_data(result.frames[index])
+        self._temperature_axis.set_title(f"Temperature at {time_us:.6g} µs")
+        self.frame_time_var.set(f"{time_us:.6g} µs  (frame {index + 1}/{len(result.frame_times_s)})")
         for marker in self._time_markers:
             marker.set_xdata([time_us, time_us])
         self.canvases["Temperature"].draw_idle()
+        if self._electrical_text is not None and self.result_circuit is not None:
+            self._electrical_text.set_text(_plain(self.circuit_text(self._step_index(index))))
+            for marker in self._electrical_markers:
+                marker.set_xdata([time_us, time_us])
+            self.canvases["Electrical"].draw_idle()
 
-    def toggle_temperature_playback(self):
+    def toggle_playback(self):
         if self.result is None:
             return
         if self._animation_after is not None:
-            self.stop_temperature_playback()
+            self.stop_playback()
             return
-        if int(round(self.time_var.get())) >= len(self.result.times_s) - 1:
+        if int(round(self.time_var.get())) >= len(self.result.frame_times_s) - 1:
             self.time_var.set(0)
-            self.show_temperature_frame(0)
         self.play_button.configure(text="Pause")
-        self._advance_temperature_playback()
+        self._advance()
 
-    def _advance_temperature_playback(self):
+    def _advance(self):
         self._animation_after = None
         if self.result is None:
-            self.stop_temperature_playback()
+            self.stop_playback()
             return
         index = int(round(self.time_var.get())) + 1
-        if index >= len(self.result.times_s):
-            self.stop_temperature_playback()
+        if index >= len(self.result.frame_times_s):
+            self.stop_playback()
             return
         self.time_var.set(index)
-        self.show_temperature_frame(index)
-        self._animation_after = self.after(120, self._advance_temperature_playback)
+        self.show_frame(index)
+        self._animation_after = self.after(100, self._advance)
 
-    def stop_temperature_playback(self):
+    def stop_playback(self):
         if self._animation_after is not None:
             self.after_cancel(self._animation_after)
             self._animation_after = None
@@ -904,52 +1311,39 @@ class ThermalSimulatorApp(tk.Tk):
             self.play_button.configure(text="Play")
 
     def export_results(self):
-        if self.result is None or self.grid is None or self.layout is None:
-            messagebox.showinfo("No results", "Run a simulation before exporting.", parent=self)
+        if self.result is None:
+            messagebox.showinfo("No results", "Run a transient before exporting.", parent=self)
             return
-        initial = f"{self.layout.path.stem}_{self.layout.cell_name}_electrothermal.npz"
-        path = filedialog.asksaveasfilename(parent=self, title="Export simulation results", initialfile=initial,
-                                            defaultextension=".npz",
+        path = filedialog.asksaveasfilename(parent=self, title="Export results", defaultextension=".npz",
+                                            initialfile="electrothermal_transient.npz",
                                             filetypes=(("NumPy archive", "*.npz"), ("All files", "*.*")))
-        if not path:
-            return
-        metadata = {
-            "gds": str(self.layout.path), "cell": self.layout.cell_name,
-            "pulse_duration_s": self.result.pulse_duration_s, "ambient_c": self.result.ambient_c,
-            "voltage_v": self.result.electrical.voltage_v,
-            "resistance_ohm": self.result.electrical.resistance_ohm,
-            "current_a": self.result.electrical.current_a,
-            "gds_coordinate_unit_m": self.layout.unit_m,
-            "grid_dx_m": self.grid.dx_m, "grid_dy_m": self.grid.dy_m,
-            "settings": self.last_settings,
-            "source_contact": self.source_point, "ground_contact": self.ground_point,
-            "heater_rectangle": self.last_settings.get("heater_rectangle"),
-            "heater_material": vars(self.heater_material),
-            "lumped_resistors": self.last_settings.get("lumped_resistors", []),
-            "background": vars(self.background),
-            "layer_materials": {
-                f"{key[0]}/{key[1]}": None if material is None else vars(material)
-                for key, material in self.assignments.items()
-            },
-            "arm_temperature_definition": "spatial mean along full arm centreline; differential = hot - cold",
-            "arm_probe_names": list(self.result.arm_traces),
-        }
+        if path:
+            self.export_results_path(Path(path))
+
+    def export_results_path(self, path: Path):
+        result, grid = self.result, self.result_grid
+        traces = list(result.arm_traces.values())
+        empty = np.empty((0, len(result.times_s)))
         try:
-            traces = tuple(self.result.arm_traces.values())
-            trace_shape = (0, len(self.result.times_s))
             np.savez_compressed(
-                path, x=self.grid.x, y=self.grid.y, times_s=self.result.times_s,
-                temperature_c=self.result.temperature_c, max_temperature_c=self.result.max_temperature_c,
-                potential_v=self.result.electrical.potential_v, power_w=self.result.electrical.power_w,
-                arm_probe_names=np.asarray([trace.name for trace in traces]),
-                arm_hot_temperature_c=np.stack([trace.hot_temperature_c for trace in traces])
-                if traces else np.empty(trace_shape),
-                arm_cold_temperature_c=np.stack([trace.cold_temperature_c for trace in traces])
-                if traces else np.empty(trace_shape),
-                arm_differential_temperature_c=np.stack(
-                    [trace.differential_temperature_c for trace in traces])
-                if traces else np.empty(trace_shape),
-                metadata=json.dumps(metadata),
+                path, x=grid.x, y=grid.y, times_s=result.times_s,
+                heater_names=np.asarray(result.heater_names), heater_temperature_c=result.heater_temperature_c,
+                heater_power_w=result.heater_power_w, heater_resistance_ohm=self.result_circuit.heater_resistance,
+                channel_names=np.asarray(result.channel_names), channel_voltage_v=result.channel_voltage_v,
+                frame_times_s=result.frame_times_s, temperature_c=result.frames,
+                arm_probe_names=np.asarray([t.name for t in traces]),
+                arm_hot_temperature_c=np.stack([t.hot_temperature_c for t in traces]) if traces else empty,
+                arm_cold_temperature_c=np.stack([t.cold_temperature_c for t in traces]) if traces else empty,
+                arm_differential_temperature_c=np.stack([t.differential_temperature_c for t in traces])
+                if traces else empty,
+                steady_matrix_k_per_w=result.steady_matrix if result.steady_matrix is not None else np.empty((0, 0)),
+                setup=self.project.to_json(),
+                notes=json.dumps({
+                    "heater_temperature": "Joule-power-weighted mean over each heater",
+                    "arm_temperature": "mean along the full arm centre line; differential = hot - cold",
+                    "temperature_targets_v": result.temperature_voltages,
+                    "gds_coordinate_unit_m": grid.unit_m, "grid_step_m": grid.step_m,
+                }),
             )
         except Exception as exc:
             messagebox.showerror("Export failed", str(exc), parent=self)
@@ -957,144 +1351,279 @@ class ThermalSimulatorApp(tk.Tk):
         self._set_status(f"Exported {path}")
 
 
-class ResistorDialog(tk.Toplevel):
-    def __init__(self, parent, resistor: CircuitResistor | None = None, title: str = "Resistor"):
+def _check_inside(bounds, solutions, probes):
+    """Heaters and selected probes must lie inside the thermal boundary."""
+
+    x0, y0, x1, y1 = bounds
+    for solution in solutions:
+        hx0, hy0, hx1, hy1 = solution.bounds
+        if hx0 < x0 or hy0 < y0 or hx1 > x1 or hy1 > y1:
+            raise ValueError(f"Heater {solution.heater.name} is not inside the thermal boundary")
+    for probe in probes:
+        points = np.vstack((probe.hot_points, probe.cold_points))
+        if (points[:, 0].min() < x0 or points[:, 1].min() < y0 or
+                points[:, 0].max() > x1 or points[:, 1].max() > y1):
+            raise ValueError(f"MZI probe {probe.name} is not inside the thermal boundary; deselect it")
+
+
+def _resistor_path(a: np.ndarray, b: np.ndarray, size: float):
+    """A straight wire with a fixed-size zigzag resistor symbol at its middle."""
+
+    vector = b - a
+    length = float(np.hypot(*vector))
+    if length == 0:
+        return [a[0]], [a[1]]
+    direction = vector / length
+    normal = np.array((-direction[1], direction[0]))
+    span = min(size, length / 2)
+    t = (length - span) / 2 + np.linspace(0, span, 8)
+    offsets = np.zeros_like(t)
+    offsets[1:-1] = np.where(np.arange(1, len(t) - 1) % 2, 1, -1) * span * 0.2
+    zig = a + np.outer(t, direction) + np.outer(offsets, normal)
+    points = np.vstack((a, zig, b))
+    return points[:, 0], points[:, 1]
+
+
+def _ask_string(parent, title, label, initial=""):
+    dialog = _FormDialog(parent, title, [(label, "value", initial)])
+    parent.wait_window(dialog)
+    return dialog.values["value"].strip() if dialog.values else None
+
+
+class _FormDialog(tk.Toplevel):
+    """Small modal form; subclasses add fields in ``build`` and validate in ``collect``."""
+
+    def __init__(self, parent, title, fields=()):
         super().__init__(parent)
         self.title(title)
         self.configure(background=BG)
         self.resizable(False, False)
         self.transient(parent)
-        self.grab_set()
-        self.accepted = False
-        self.resistor = None
-        resistor = resistor or CircuitResistor("resistor", "A", "B", 1.0)
-        body = ttk.Frame(self, padding=12)
-        body.pack(fill="both", expand=True)
+        self.values = None
+        self.body = ttk.Frame(self, padding=12)
+        self.body.pack(fill="both", expand=True)
         self.variables = {}
-        fields = (
-            ("Name", "name", resistor.name),
-            ("Terminal A", "node_a", resistor.node_a),
-            ("Terminal B", "node_b", resistor.node_b),
-            ("Resistance (ohm)", "resistance", f"{resistor.resistance_ohm:g}"),
-        )
-        for row, (label, key, value) in enumerate(fields):
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=2)
-            variable = tk.StringVar(value=value)
-            ttk.Entry(body, textvariable=variable, width=24).grid(row=row, column=1, sticky="ew", pady=2)
-            self.variables[key] = variable
-        buttons = ttk.Frame(body)
-        buttons.grid(row=len(fields), column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="left")
-        ttk.Button(buttons, text="Apply", style="Accent.TButton", command=self.accept).pack(
-            side="left", padx=(6, 0))
-        self.bind("<Return>", lambda _event: self.accept())
-        self.bind("<Escape>", lambda _event: self.destroy())
-
-    def accept(self):
-        try:
-            resistor = CircuitResistor(
-                self.variables["name"].get().strip(), self.variables["node_a"].get().strip(),
-                self.variables["node_b"].get().strip(), float(self.variables["resistance"].get()),
-            )
-            if not resistor.name or not resistor.node_a or not resistor.node_b:
-                raise ValueError("Name and both terminals are required")
-            if resistor.node_a == resistor.node_b:
-                raise ValueError("The two terminals must be different")
-            if not np.isfinite(resistor.resistance_ohm) or resistor.resistance_ohm <= 0:
-                raise ValueError("Resistance must be positive")
-        except Exception as exc:
-            messagebox.showerror("Invalid resistor", str(exc), parent=self)
-            return
-        self.resistor = resistor
-        self.accepted = True
-        self.destroy()
-
-
-class MaterialDialog(tk.Toplevel):
-    def __init__(self, parent, material: Material, allow_disable: bool, title: str):
-        super().__init__(parent)
-        self.title(title)
-        self.configure(background=BG)
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grab_set()
-        self.accepted = False
-        self.material: Material | None = None
-        body = ttk.Frame(self, padding=12)
-        body.pack(fill="both", expand=True)
-        self.enabled = tk.BooleanVar(value=True)
-        if allow_disable:
-            ttk.Checkbutton(body, text="Enable this layer", variable=self.enabled).grid(
-                row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
-        ttk.Label(body, text="Preset").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=2)
-        self.preset = ttk.Combobox(body, values=tuple(MATERIAL_PRESETS), state="readonly")
-        self.preset.grid(row=1, column=1, sticky="ew", pady=2)
-        self.preset.bind("<<ComboboxSelected>>", self._apply_preset)
-        fields = (
-            ("Name", "name", material.name),
-            ("Electrical conductivity (S/m)", "sigma", f"{material.electrical_conductivity:g}"),
-            ("Thermal conductivity (W/m K)", "k", f"{material.thermal_conductivity:g}"),
-            ("Density (kg/m3)", "rho", f"{material.density:g}"),
-            ("Heat capacity (J/kg K)", "cp", f"{material.heat_capacity:g}"),
-            ("Thickness (um)", "thickness", f"{material.thickness_um:g}"),
-        )
-        self.variables = {}
-        for row, (label, key, value) in enumerate(fields, 2):
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=2)
-            variable = tk.StringVar(value=value)
-            ttk.Entry(body, textvariable=variable, width=22).grid(row=row, column=1, sticky="ew", pady=2)
-            self.variables[key] = variable
-        buttons = ttk.Frame(body)
-        buttons.grid(row=8, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        self.row = 0
+        for label, key, value in fields:
+            self.add_entry(label, key, value)
+        self.build()
+        buttons = ttk.Frame(self.body)
+        buttons.grid(row=99, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="left")
         ttk.Button(buttons, text="Apply", style="Accent.TButton", command=self.accept).pack(side="left", padx=(6, 0))
         self.bind("<Return>", lambda _event: self.accept())
         self.bind("<Escape>", lambda _event: self.destroy())
         self.update_idletasks()
-        self.geometry(f"+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 80}")
+        self.geometry(f"+{parent.winfo_rootx() + 120}+{parent.winfo_rooty() + 100}")
+        self.grab_set()
 
-    def _apply_preset(self, _event=None):
-        material = MATERIAL_PRESETS[self.preset.get()]
-        values = {
-            "name": material.name, "sigma": material.electrical_conductivity,
-            "k": material.thermal_conductivity, "rho": material.density,
-            "cp": material.heat_capacity, "thickness": material.thickness_um,
-        }
-        for key, value in values.items():
-            self.variables[key].set(f"{value:g}" if isinstance(value, float) else value)
+    def add_entry(self, label, key, value, widget=None):
+        label_widget = ttk.Label(self.body, text=label)
+        label_widget.grid(row=self.row, column=0, sticky="w", padx=(0, 12), pady=2)
+        variable = tk.StringVar(value=str(value))
+        widget = widget(self.body, variable) if widget else ttk.Entry(self.body, textvariable=variable, width=26)
+        widget.grid(row=self.row, column=1, sticky="ew", pady=2)
+        self.variables[key] = variable
+        self.row += 1
+        return variable, label_widget, widget
+
+    def add_combo(self, label, key, value, values):
+        return self.add_entry(label, key, value, lambda parent, variable: ttk.Combobox(
+            parent, textvariable=variable, values=list(values), state="readonly", width=24))
+
+    def add_note(self, text):
+        ttk.Label(self.body, text=text, wraplength=320).grid(row=self.row, column=0, columnspan=2,
+                                                             sticky="w", pady=(0, 6))
+        self.row += 1
+
+    def build(self):
+        pass
+
+    def collect(self):
+        return {key: variable.get() for key, variable in self.variables.items()}
 
     def accept(self):
-        if not self.enabled.get():
-            self.material = None
-            self.accepted = True
-            self.destroy()
-            return
         try:
-            self.material = Material(
-                self.variables["name"].get().strip() or "Custom",
-                float(self.variables["sigma"].get()), float(self.variables["k"].get()),
-                float(self.variables["rho"].get()), float(self.variables["cp"].get()),
-                float(self.variables["thickness"].get()),
-            )
-            self.material.validate()
+            values = self.collect()
         except Exception as exc:
-            messagebox.showerror("Invalid material", str(exc), parent=self)
+            messagebox.showerror(self.title(), str(exc), parent=self)
             return
-        self.accepted = True
+        self.values = values
         self.destroy()
 
 
-def _point_in_polygon(x: float, y: float, polygon: np.ndarray) -> bool:
-    inside = False
-    j = len(polygon) - 1
-    for i in range(len(polygon)):
-        yi, yj = polygon[i, 1], polygon[j, 1]
-        if (yi > y) != (yj > y):
-            crossing = (polygon[j, 0] - polygon[i, 0]) * (y - yi) / (yj - yi) + polygon[i, 0]
-            if x < crossing:
-                inside = not inside
-        j = i
-    return inside
+class WaveformFields:
+    """Waveform controls shared by the pad and waveform dialogs."""
+
+    def __init__(self, dialog: _FormDialog, waveform: Waveform):
+        self.kind, _, combo = dialog.add_combo("Waveform", "kind", WAVEFORM_LABELS[waveform.kind],
+                                               WAVEFORM_LABELS.values())
+        self.value, self.value_label, self.value_entry = dialog.add_entry("Value", "value", f"{waveform.value:g}")
+        self.high, self.high_label, self.high_entry = dialog.add_entry("High (V)", "high", f"{waveform.high:g}")
+        self.period, self.period_label, self.period_entry = dialog.add_entry(
+            "Period (µs)", "period", f"{waveform.period_s * 1e6:g}")
+        self.duty, self.duty_label, self.duty_entry = dialog.add_entry("Duty (%)", "duty", f"{waveform.duty * 100:g}")
+        self.delay, self.delay_label, self.delay_entry = dialog.add_entry(
+            "Delay / step time (µs)", "delay", f"{waveform.delay_s * 1e6:g}")
+        combo.bind("<<ComboboxSelected>>", lambda _event: self.update())
+        self.update()
+
+    def kind_key(self):
+        return next(key for key, label in WAVEFORM_LABELS.items() if label == self.kind.get())
+
+    def update(self):
+        kind = self.kind_key()
+        self.value_label.configure(text={"off": "Value (unused)", "constant": "Voltage (V)",
+                                         "step": "Voltage before (V)", "square": "Low (V)",
+                                         "temperature": "Target heater T (°C)"}[kind])
+        self.high_label.configure(text="Voltage after (V)" if kind == "step" else "High (V)")
+        for widgets, shown in (((self.value_label, self.value_entry), kind != "off"),
+                               ((self.high_label, self.high_entry), kind in ("step", "square")),
+                               ((self.period_label, self.period_entry), kind == "square"),
+                               ((self.duty_label, self.duty_entry), kind == "square"),
+                               ((self.delay_label, self.delay_entry), kind in ("step", "square"))):
+            for widget in widgets:
+                widget.grid() if shown else widget.grid_remove()
+
+    def waveform(self) -> Waveform:
+        values = {key: _number(variable, label) for key, variable, label in (
+            ("value", self.value, "Value"), ("high", self.high, "High"), ("period", self.period, "Period"),
+            ("duty", self.duty, "Duty"), ("delay", self.delay, "Delay"))}
+        waveform = Waveform(self.kind_key(), values["value"], values["high"], values["period"] * 1e-6,
+                            values["duty"] / 100, values["delay"] * 1e-6)
+        waveform.validate("Waveform")
+        return waveform
+
+
+class WaveformDialog(_FormDialog):
+    def __init__(self, parent, waveform: Waveform, title):
+        self.initial = waveform
+        self.waveform = None
+        super().__init__(parent, title)
+
+    def build(self):
+        self.fields = WaveformFields(self, self.initial)
+
+    def collect(self):
+        self.waveform = self.fields.waveform()
+        return {}
+
+
+class PadDialog(_FormDialog):
+    def __init__(self, parent, pad: Pad | None, position, heaters, taken):
+        self.initial = pad or Pad(parent._next_name("P"), "Drive", *(position or (0.0, 0.0)))
+        self.heaters, self.taken = heaters, taken
+        self.pad = None
+        super().__init__(parent, "Edit pad" if pad else "New pad")
+
+    def build(self):
+        pad = self.initial
+        self.add_entry("Name", "name", pad.name)
+        self.add_combo("Kind", "kind", pad.kind, PAD_KINDS)
+        self.add_entry("x (GDS)", "x", f"{pad.x:.8g}")
+        self.add_entry("y (GDS)", "y", f"{pad.y:.8g}")
+        self.add_combo("Controlled heater", "heater", pad.heater, [""] + list(self.heaters))
+        self.add_note("The controlled heater is only used by a temperature target. Waveforms apply to Drive pads.")
+        self.fields = WaveformFields(self, pad.waveform)
+
+    def collect(self):
+        values = super().collect()
+        name = values["name"].strip()
+        if not name or ":" in name:
+            raise ValueError("A pad needs a name without ':'")
+        if name in self.taken:
+            raise ValueError(f"{name!r} is already used")
+        waveform = self.fields.waveform() if values["kind"] == "Drive" else Waveform()
+        if waveform.kind == "temperature" and not values["heater"]:
+            raise ValueError("A temperature target needs the heater it controls")
+        self.pad = Pad(name, values["kind"], _number(self.variables["x"], "x"), _number(self.variables["y"], "y"),
+                       waveform, values["heater"])
+        return values
+
+
+class ResistorDialog(_FormDialog):
+    def __init__(self, parent, resistor: Resistor, nodes, taken):
+        self.initial, self.nodes, self.taken = resistor, nodes, taken
+        self.resistor = None
+        super().__init__(parent, "Resistor")
+
+    def build(self):
+        r = self.initial
+        self.add_entry("Name", "name", r.name)
+        self.add_combo("Node A", "a", r.node_a, self.nodes)
+        self.add_combo("Node B", "b", r.node_b, self.nodes)
+        self.add_entry("Resistance (Ω)", "ohm", f"{r.resistance_ohm:g}")
+
+    def collect(self):
+        values = super().collect()
+        name = values["name"].strip()
+        if not name or name in self.taken:
+            raise ValueError("The resistor needs a unique name")
+        if not values["a"] or not values["b"] or values["a"] == values["b"]:
+            raise ValueError("Choose two different nodes")
+        ohm = _number(self.variables["ohm"], "Resistance")
+        if ohm <= 0:
+            raise ValueError("Resistance must be positive")
+        self.resistor = Resistor(name, values["a"], values["b"], ohm)
+        return values
+
+
+class LayerDialog(_FormDialog):
+    def __init__(self, parent, key, setting: LayerSetting, background=False):
+        self.key, self.initial, self.is_background = key, setting, background
+        self.setting = None
+        super().__init__(parent, "Background film" if background else f"Layer {key[0]}/{key[1]}")
+
+    def build(self):
+        setting = self.initial
+        if not self.is_background:
+            _, _, combo = self.add_combo("Role", "role", setting.role, ROLES)
+            self.help = ttk.Label(self.body, text=ROLE_HELP[setting.role], wraplength=320)
+            self.help.grid(row=self.row, column=0, columnspan=2, sticky="w", pady=(0, 6))
+            self.row += 1
+            combo.bind("<<ComboboxSelected>>", lambda _event: self._role_changed())
+        material = setting.material or MATERIAL_PRESETS[DEFAULT_ROLE_MATERIAL["Heater"]]
+        _, _, preset = self.add_combo("Preset", "preset", "", list(MATERIAL_PRESETS))
+        preset.bind("<<ComboboxSelected>>",
+                    lambda _event: self._apply(MATERIAL_PRESETS[self.variables["preset"].get()]))
+        self.add_entry("Material name", "name", material.name)
+        self.add_entry("Electrical conductivity (S/m)", "sigma", f"{material.electrical_conductivity:.6g}")
+        self.add_entry("or sheet resistance (Ω/sq)", "rs", "")
+        self.add_entry("Thermal conductivity (W/m K)", "k", f"{material.thermal_conductivity:g}")
+        self.add_entry("Density (kg/m³)", "rho", f"{material.density:g}")
+        self.add_entry("Heat capacity (J/kg K)", "cp", f"{material.heat_capacity:g}")
+        self.add_entry("Thickness (µm)", "t", f"{material.thickness_um:g}")
+        self.add_note("A sheet resistance, when given, sets the conductivity from the thickness. "
+                      "Only Heater layers use the electrical conductivity.")
+
+    def _role_changed(self):
+        role = self.variables["role"].get()
+        self.help.configure(text=ROLE_HELP[role])
+        if role != "Ignore" and self.initial.role != role:
+            self._apply(default_setting(role).material)
+
+    def _apply(self, material: Material):
+        for key, value in (("name", material.name), ("sigma", f"{material.electrical_conductivity:.6g}"),
+                           ("k", f"{material.thermal_conductivity:g}"), ("rho", f"{material.density:g}"),
+                           ("cp", f"{material.heat_capacity:g}"), ("t", f"{material.thickness_um:g}"), ("rs", "")):
+            self.variables[key].set(value)
+
+    def collect(self):
+        values = super().collect()
+        role = "Passive" if self.is_background else values["role"]
+        if role == "Ignore":
+            self.setting = LayerSetting("Ignore", None)
+            return values
+        material = Material(values["name"].strip() or "Custom", _number(self.variables["sigma"], "Conductivity"),
+                            _number(self.variables["k"], "Thermal conductivity"),
+                            _number(self.variables["rho"], "Density"), _number(self.variables["cp"], "Heat capacity"),
+                            _number(self.variables["t"], "Thickness"))
+        if values["rs"].strip():
+            material = material.with_sheet_resistance(_number(self.variables["rs"], "Sheet resistance"))
+        setting = LayerSetting(role, material)
+        setting.validate(self.key or (0, 0))
+        self.setting = setting
+        return values
 
 
 def main():
