@@ -42,8 +42,11 @@ from benes.thermal.model import (
     extract_heater,
     load_gds,
     network_domain,
+    heater_polygon_at,
     simulate_network,
+    suggest_contacts,
 )
+from benes.thermal.layout_view import LayoutView
 from benes.thermal.project import DEFAULT_SETTINGS, Project, default_setting, key_text
 
 # Notebook tabs that are not yet mapped have a 1x1 px canvas; constrained layout
@@ -124,7 +127,9 @@ class ThermalSimulatorApp(tk.Tk):
         self.result_heaters: list[Heater] = []
         self.pick_mode: str | None = None
         self.pick_memory: dict = {}
-        self.layout_axis = None
+        self._hover_key = None
+        self._drag = None
+        self._base_focus = None
         self._running = False
         self._cancel = threading.Event()
         self._animation_after = None
@@ -132,7 +137,6 @@ class ThermalSimulatorApp(tk.Tk):
         self._electrical_text = None
         self._time_markers = ()
         self._electrical_markers = ()
-        self._fit_layout = True
 
         self._build_menu()
         self._build_ui()
@@ -237,17 +241,19 @@ class ThermalSimulatorApp(tk.Tk):
         ttk.Checkbutton(box, text="Draw small ignored layers", variable=self.show_ignored,
                         command=self.draw_layout).pack(anchor="w", pady=(4, 0))
 
-        box = self._section(controls, "3. Heaters (click contact A, then B)")
+        box = self._section(controls, "3. Heaters")
         self.heater_tree = self._tree(box, (("name", "Heater", 80), ("r", "R (Ω)", 70), ("a", "A", 90),
                                             ("b", "B", 90)), height=5)
         self.heater_tree.bind("<Double-1>", lambda _event: self.rename_heater())
-        self._buttons(box, ("Add by clicking", self.start_heater_pick))
+        self._buttons(box, ("Add heaters (click each)", self.start_heater_pick),
+                      ("Manual contacts", self.start_manual_heater_pick))
         self._buttons(box, ("Rename...", self.rename_heater), ("Remove", self.remove_heater),
                       ("Zoom", self.zoom_heater))
         self.electrical_grid = self._entry_row(box, "Heater mesh (µm, or auto)", DEFAULT_SETTINGS["electrical_grid_um"])
         self.contact_um = self._entry_row(box, "Contact diameter (µm)", DEFAULT_SETTINGS["contact_um"])
-        ttk.Label(box, wraplength=350, text="A contact is the heater/routing overlap under the click, or the heater "
-                  "metal within the contact diameter. Only the heater is meshed electrically.").pack(anchor="w")
+        ttk.Label(box, wraplength=350, text="Click a heater: its contacts go on its routing overlaps, or its "
+                  "ends without routing. Drag a contact to move it. Only the heater is meshed electrically."
+                  ).pack(anchor="w")
 
         box = self._section(controls, "4. Lumped circuit (drawn on the layout)")
         ttk.Label(box, text="Pads: Drive = voltage channel, Ground = 0 V, Node = junction").pack(anchor="w")
@@ -263,7 +269,7 @@ class ThermalSimulatorApp(tk.Tk):
         self.resistor_tree.bind("<Double-1>", lambda _event: self.edit_resistor())
         self.show_resistor_labels = tk.BooleanVar(value=True)
         ttk.Checkbutton(box, text="Show resistor values on the layout", variable=self.show_resistor_labels,
-                        command=self.draw_layout).pack(anchor="w", pady=(4, 0))
+                        command=self.draw_overlay).pack(anchor="w", pady=(4, 0))
         self._buttons(box, ("Add (click 2 nodes)", self.start_resistor_pick), ("Edit...", self.edit_resistor),
                       ("Remove", self.remove_resistors))
 
@@ -288,7 +294,7 @@ class ThermalSimulatorApp(tk.Tk):
         box = self._section(controls, "6. MZI arm probes")
         self.probe_tree = self._tree(box, (("name", "MZI", 110), ("device", "Heater", 80)), height=6,
                                      selectmode="extended")
-        self.probe_tree.bind("<<TreeviewSelect>>", lambda _event: self.draw_layout())
+        self.probe_tree.bind("<<TreeviewSelect>>", lambda _event: self.draw_overlay())
         self._buttons(box, ("Select all", self.select_all_probes), ("Clear", self.clear_probes))
         self.load_benes_arm_probes()
 
@@ -320,13 +326,18 @@ class ThermalSimulatorApp(tk.Tk):
             canvas.get_tk_widget().pack(fill="both", expand=True)
             self.plot_pages[name], self.figures[name] = page, figure
             self.canvases[name], self.toolbars[name] = canvas, toolbar
-        self.canvases["Layout"].mpl_connect("button_press_event", self.on_layout_click)
+        self.view = LayoutView(self.figures["Layout"], self.canvases["Layout"], self.toolbars["Layout"])
+        self.view.on_click, self.view.on_hover = self.on_click, self.on_hover
+        self.view.on_drag_start, self.view.on_drag_move = self.on_drag_start, self.on_drag_move
+        self.view.on_drag_end = self.on_drag_end
         layout_bar = ttk.Frame(self.plot_pages["Layout"], padding=(8, 4))
         layout_bar.pack(fill="x", side="top", before=self.canvases["Layout"].get_tk_widget())
         ttk.Button(layout_bar, text="Fit layout", command=self.fit_layout).pack(side="left")
         ttk.Button(layout_bar, text="Fit circuit", command=self.fit_circuit).pack(side="left", padx=(6, 0))
         self.pick_label = ttk.Label(layout_bar, text="", foreground=ACCENT)
         self.pick_label.pack(side="left", padx=(12, 0))
+        ttk.Label(layout_bar, text="Scroll: zoom   Right-drag: pan   Drag a pad or contact to move it   Esc: stop"
+                  ).pack(side="right")
 
         self.time_var = tk.DoubleVar(value=0)
         self.scales = []
@@ -352,6 +363,8 @@ class ThermalSimulatorApp(tk.Tk):
         return self.frame_time_var
 
     def _blank(self, name, text):
+        if name == "Layout" and hasattr(self, "view"):
+            self.view.clear()
         figure = self.figures[name]
         figure.clear()
         axis = figure.add_subplot(111)
@@ -390,7 +403,8 @@ class ThermalSimulatorApp(tk.Tk):
         self.file_label.configure(text=f"{path}  ·  unit {layout.unit_m:g} m")
         self.solutions.clear()
         self._clear_result()
-        self._fit_layout = True
+        if hasattr(self, "view"):
+            self.view.clear()  # a new layout: fit the view to it
         self.refresh_all()
         self.refresh_domain()
         self._set_status(f"Loaded {path.name}: {layout.cell_name}, {len(layout.layers)} layers")
@@ -552,6 +566,7 @@ class ThermalSimulatorApp(tk.Tk):
         self.project.layers[key] = setting
         self._model_changed()
         self.refresh_layers()
+        self.draw_layout()
         self.solve_heaters(quiet=True)
 
     def edit_background(self):
@@ -598,7 +613,7 @@ class ThermalSimulatorApp(tk.Tk):
             except Exception as exc:
                 errors.append(f"{heater.name}: {exc}")
         self.refresh_heaters()
-        self.draw_layout()
+        self.draw_overlay()
         if errors:
             if quiet:
                 self._set_status(f"{len(errors)} heater(s) not solved: {errors[0]}")
@@ -613,7 +628,19 @@ class ThermalSimulatorApp(tk.Tk):
         if not any(s.role == "Heater" for s in self.project.layers.values()):
             messagebox.showinfo("Heater layer", "Give the heater layer the Heater role first (section 2).", parent=self)
             return
-        self._start_pick("heater_a", "Click heater contact A (Esc cancels)")
+        self._start_pick("heater", "Click a heater to add it (Esc to finish)")
+
+    def start_manual_heater_pick(self):
+        if self.start_heater_check():
+            self._start_pick("heater_a", "Click heater contact A (Esc cancels)")
+
+    def start_heater_check(self):
+        if not self._require_layout():
+            return False
+        if not any(s.role == "Heater" for s in self.project.layers.values()):
+            messagebox.showinfo("Heater layer", "Give the heater layer the Heater role first (section 2).", parent=self)
+            return False
+        return True
 
     def _selected_heater(self):
         selection = self.heater_tree.selection()
@@ -672,7 +699,7 @@ class ThermalSimulatorApp(tk.Tk):
     # ----------------------------------------------------------- circuit
     def start_pad_pick(self):
         if self._require_layout():
-            self._start_pick("pad", "Click where the pad goes (Esc cancels)")
+            self._start_pick("pad", "Click where the pad goes (Esc to finish)")
 
     def start_resistor_pick(self):
         if not self._require_layout():
@@ -713,7 +740,7 @@ class ThermalSimulatorApp(tk.Tk):
         self._clear_result()
         self.refresh_pads()
         self.refresh_resistors()
-        self.draw_layout()
+        self.draw_overlay()
 
     def edit_selected_waveforms(self):
         pads = [p for p in self._selected_pads() if p.kind == "Drive"]
@@ -750,7 +777,7 @@ class ThermalSimulatorApp(tk.Tk):
         self._clear_result()
         self.refresh_pads()
         self.refresh_resistors()
-        self.draw_layout()
+        self.draw_overlay()
 
     def _used_names(self, exclude=None):
         names = {p.name for p in self.project.pads} | {r.name for r in self.project.resistors}
@@ -782,7 +809,7 @@ class ThermalSimulatorApp(tk.Tk):
             self.project.resistors[self.project.resistors.index(old)] = new
         self._clear_result()
         self.refresh_resistors()
-        self.draw_layout()
+        self.draw_overlay()
 
     def remove_resistors(self):
         names = set(self.resistor_tree.selection())
@@ -790,7 +817,7 @@ class ThermalSimulatorApp(tk.Tk):
             self.project.resistors = [r for r in self.project.resistors if r.name not in names]
             self._clear_result()
             self.refresh_resistors()
-            self.draw_layout()
+            self.draw_overlay()
 
     def _next_name(self, prefix):
         used = self._used_names()
@@ -812,7 +839,7 @@ class ThermalSimulatorApp(tk.Tk):
         self.project.settings["domain"] = box
         self._clear_result()
         self.refresh_domain()
-        self.draw_layout()
+        self.draw_overlay()
 
     def clear_domain(self):
         self.set_domain(None)
@@ -832,59 +859,185 @@ class ThermalSimulatorApp(tk.Tk):
         self.domain_label.configure(text=text)
 
     # ------------------------------------------------------------- picking
+    @property
+    def layout_axis(self):
+        return self.view.axis
+
     def _start_pick(self, mode, text):
+        self.view.release_toolbar()
         self.pick_mode = mode
         self.pick_label.configure(text=text)
         self.views.select(self.plot_pages["Layout"])
         self._set_status(text)
+        self._hover_key = None
+        self.view.draw_hover(None)
 
     def cancel_pick(self):
         self.pick_mode = None
         self.pick_memory.clear()
         self.pick_label.configure(text="")
-        self.draw_layout()
+        self._hover_key = None
+        self.view.draw_hover(None)
+        self.draw_overlay()
 
-    def nearest_node(self, x_pixel, y_pixel, pixels=18):
-        axis = self.layout_axis
+    def nearest_node(self, x_pixel, y_pixel, pixels=14):
+        if self.view.axis is None:
+            return None
         best, best_distance = None, pixels
         for node in self.project.node_names():
             position = self.project.node_position(node)
             if position is None:
                 continue
-            x, y = axis.transData.transform(position)
+            x, y = self.view.pixel(position)
             distance = np.hypot(x - x_pixel, y - y_pixel)
             if distance < best_distance:
                 best, best_distance = node, distance
         return best
 
-    def on_layout_click(self, event):
-        if (self.pick_mode is None or event.inaxes is None or event.xdata is None or
-                self.toolbars["Layout"].mode):
+    def _heater_mode(self):
+        return self.pick_mode in ("heater", "heater_a", "heater_b")
+
+    def on_hover(self, point, pixel):
+        """Highlight what a click would act on; redraw only when that target changes."""
+        key, draw = None, None
+        if point is not None and self.layout is not None:
+            if self._heater_mode():
+                found = heater_polygon_at(self.layout, self.project.layers, point, 6 * self.view.pixel_size())
+                if found is not None:
+                    polygon = self.layout.layer(found[0]).polygons[found[1]]
+                    key = ("polygon", found)
+
+                    def draw_polygon(axis, polygon=polygon):
+                        from matplotlib.patches import Polygon
+
+                        axis.add_patch(Polygon(polygon, closed=True, facecolor=ACCENT, alpha=0.3,
+                                               edgecolor=ACCENT, linewidth=2, zorder=4))
+                    draw = draw_polygon
+            elif self.pick_mode == "domain_b":
+                corner = self.pick_memory["corner"]
+                key = ("domain", point)
+
+                def draw_box(axis, corner=corner, point=point):
+                    from matplotlib.patches import Rectangle
+
+                    axis.add_patch(Rectangle(corner, point[0] - corner[0], point[1] - corner[1], fill=False,
+                                             edgecolor=ACCENT, linestyle=":", linewidth=1.2, zorder=5))
+                draw = draw_box
+            elif self.pick_mode in (None, "res_a", "res_b"):
+                node = self.nearest_node(*pixel)
+                if node is not None:
+                    key = ("node", node)
+                    position = self.project.node_position(node)
+
+                    def draw_node(axis, position=position, node=node):
+                        axis.plot(*position, marker="o", markersize=16, markerfacecolor="none",
+                                  markeredgecolor=ACCENT, markeredgewidth=1.8, zorder=9)
+                        axis.annotate(_plain(node), position, fontsize=8, color=ACCENT, xytext=(9, -12),
+                                      textcoords="offset points", zorder=9)
+                    draw = draw_node
+        if key != self._hover_key:
+            self._hover_key = key
+            self.view.draw_hover(draw)
+            if self.pick_mode is None:
+                self.pick_label.configure(text="Drag to move, click to select" if key else "")
+
+    def on_click(self, point, pixel):
+        if self.pick_mode is not None:
+            self.handle_pick(point, *pixel)
             return
-        self.handle_pick((float(event.xdata), float(event.ydata)), event.x, event.y)
+        node = self.nearest_node(*pixel)
+        if node is None:
+            return
+        tree, item = (self.heater_tree, node.split(":")[0]) if ":" in node else (self.pad_tree, node)
+        if tree.exists(item):
+            tree.selection_set(item)
+            tree.see(item)
+
+    def on_drag_start(self, point, pixel):
+        if self.pick_mode is not None:
+            return False
+        node = self.nearest_node(*pixel)
+        if node is None:
+            return False
+        self._drag = {"node": node, "heaters": list(self.project.heaters), "pads": list(self.project.pads)}
+        return True
+
+    def on_drag_move(self, point):
+        self._move_node(self._drag["node"], point)
+        self.view.draw_hover(None)
+        self._hover_key = None
+        self.draw_overlay()
+
+    def on_drag_end(self, point, moved):
+        drag, self._drag = self._drag, None
+        node = drag["node"]
+        if not moved:
+            self.project.heaters, self.project.pads = drag["heaters"], drag["pads"]
+            self.draw_overlay()
+            self.on_click(point, self.view.pixel(self.project.node_position(node)))
+            return
+        self._move_node(node, point)
+        self._clear_result()
+        if ":" in node:
+            name = node.split(":")[0]
+            heater = next(h for h in self.project.heaters if h.name == name)
+            self.solutions.pop(name, None)
+            try:
+                solution = self.solve_heater(heater)
+            except Exception as exc:
+                self.project.heaters, self.project.pads = drag["heaters"], drag["pads"]
+                self.solutions.pop(name, None)
+                self.solve_heaters(quiet=True)
+                messagebox.showerror("Contact not moved", str(exc), parent=self)
+            else:
+                self._set_status(f"{name}: contact moved, R = {solution.resistance_ohm:.5g} Ω")
+            self.refresh_heaters()
+        else:
+            self.refresh_pads()
+            self._set_status(f"Moved pad {node}")
+        self.draw_overlay()
+
+    def _move_node(self, node, point):
+        point = (float(point[0]), float(point[1]))
+        if ":" in node:
+            name, side = node.split(":")
+            self.project.heaters = [
+                dataclasses.replace(h, **{"point_a" if side == "A" else "point_b": point}) if h.name == name else h
+                for h in self.project.heaters]
+        else:
+            self.project.pads = [dataclasses.replace(p, x=point[0], y=point[1]) if p.name == node else p
+                                 for p in self.project.pads]
 
     def handle_pick(self, point, x_pixel=None, y_pixel=None):
         mode = self.pick_mode
+        if mode == "heater":
+            try:
+                _, contact = self._heater_settings()
+                point_a, point_b = suggest_contacts(self.layout, self.project.layers, point, contact)
+            except Exception as exc:
+                self._set_status(f"No heater there: {exc}")
+                return
+            self._confirm_heater(point_a, point_b)
+            return
         if mode == "heater_a":
             self.pick_memory["a"] = point
             self._start_pick("heater_b", "Click heater contact B (Esc cancels)")
-            self.draw_layout()
+            self.draw_overlay()
             return
         if mode == "heater_b":
             point_a = self.pick_memory.pop("a")
-            self.cancel_pick()
-            name = _ask_string(self, "New heater", "Heater name", self._next_name("H"))
-            if name:
-                self.add_heater(Heater(name, point_a, point))
+            self._confirm_heater(point_a, point)
+            if self.pick_mode == "heater_b":
+                self._start_pick("heater_a", "Click contact A of the next heater (Esc to finish)")
             return
         if mode == "pad":
-            self.cancel_pick()
             self._edit_pad(None, point)
+            self._start_pick("pad", "Click to place the next pad (Esc to finish)")
             return
         if mode == "domain_a":
             self.pick_memory["corner"] = point
             self._start_pick("domain_b", "Click the opposite corner of the thermal boundary (Esc cancels)")
-            self.draw_layout()
+            self.draw_overlay()
             return
         if mode == "domain_b":
             corner = self.pick_memory.pop("corner")
@@ -895,7 +1048,7 @@ class ThermalSimulatorApp(tk.Tk):
                 messagebox.showerror("Thermal boundary", str(exc), parent=self)
             return
         if x_pixel is None:
-            x_pixel, y_pixel = self.layout_axis.transData.transform(point)
+            x_pixel, y_pixel = self.view.pixel(point)
         node = self.nearest_node(x_pixel, y_pixel)
         if node is None:
             self._set_status("No pad or heater contact there: click closer to one")
@@ -903,14 +1056,25 @@ class ThermalSimulatorApp(tk.Tk):
         if mode == "res_a":
             self.pick_memory["node"] = node
             self._start_pick("res_b", f"From {node}: click the second node (Esc cancels)")
-            self.draw_layout()
+            self.draw_overlay()
             return
         first = self.pick_memory.pop("node")
-        self.cancel_pick()
         if node == first:
             self._set_status("A resistor needs two different nodes")
             return
         self._edit_resistor(None, first, node)
+        self._start_pick("res_a", "Click the first node of the next resistor (Esc to finish)")
+        self.draw_overlay()
+
+    def _confirm_heater(self, point_a, point_b):
+        self.pick_memory["proposal"] = (point_a, point_b)
+        self.draw_overlay()
+        dialog = HeaterDialog(self, self._next_name("H"), point_a, point_b)
+        self.wait_window(dialog)
+        self.pick_memory.pop("proposal", None)
+        if dialog.heater is not None:
+            self.add_heater(dialog.heater)
+        self.draw_overlay()
 
     def add_heater(self, heater: Heater) -> bool:
         if ":" in heater.name or heater.name in self._used_names():
@@ -924,23 +1088,33 @@ class ThermalSimulatorApp(tk.Tk):
         self.project.heaters.append(heater)
         self._clear_result()
         self.refresh_heaters()
-        self.draw_layout()
+        self.draw_overlay()
         self._set_status(f"{heater.name}: R = {solution.resistance_ohm:.5g} Ω between nodes "
                          f"{heater.node_a} and {heater.node_b}")
         return True
 
     # -------------------------------------------------------------- layout
     def _zoom_to(self, low, high, pad):
-        axis = self.layout_axis
-        if axis is None:
+        if self.view.axis is None:
             return
-        axis.set_xlim(low[0] - pad, high[0] + pad)
-        axis.set_ylim(low[1] - pad, high[1] + pad)
+        self.view.axis.set_xlim(low[0] - pad, high[0] + pad)
+        self.view.axis.set_ylim(low[1] - pad, high[1] + pad)
+        self.view.toolbar.push_current()
         self.canvases["Layout"].draw_idle()
 
+    def _layout_box(self):
+        x0, y0, x1, y1 = self.layout.bounds
+        domain = self.project.settings.get("domain")
+        if domain:  # the boundary may extend past the GDS; the background film fills it
+            x0, y0 = min(x0, domain[0]), min(y0, domain[1])
+            x1, y1 = max(x1, domain[2]), max(y1, domain[3])
+        return x0, y0, x1, y1
+
     def fit_layout(self):
-        self._fit_layout = True
-        self.draw_layout()
+        if self.layout is None:
+            return
+        x0, y0, x1, y1 = self._layout_box()
+        self.view.show((x0, y0, x1, y1), 0.02 * max(x1 - x0, y1 - y0))
 
     def fit_circuit(self):
         points = [self.project.node_position(n) for n in self.project.node_names()]
@@ -948,12 +1122,12 @@ class ThermalSimulatorApp(tk.Tk):
         domain = self.project.settings.get("domain")
         if domain:
             points += [tuple(domain[:2]), tuple(domain[2:])]
-        points = np.array(points)
-        if not len(points) or self.layout is None:
+        if not points or self.layout is None:
             self.fit_layout()
             return
-        self.draw_layout()
-        self._zoom_to(points.min(axis=0), points.max(axis=0), self.layout.um(60))
+        self.draw_overlay()
+        points = np.array(points)
+        self.view.show((*points.min(axis=0), *points.max(axis=0)), self.layout.um(60))
 
     def _focus_box(self):
         points = [self.project.node_position(n) for n in self.project.node_names()]
@@ -965,81 +1139,94 @@ class ThermalSimulatorApp(tk.Tk):
             return None
         points = np.array(points)
         pad = self.layout.um(FOCUS_PAD_UM)
-        return (*(points.min(axis=0) - pad), *(points.max(axis=0) + pad))
+        return tuple(float(v) for v in (*(points.min(axis=0) - pad), *(points.max(axis=0) + pad)))
 
-    def draw_layout(self):
-        if not hasattr(self, "figures"):
+    def _large_role_layer(self):
+        return any(len(layer.polygons) > LARGE_LAYER and
+                   self.project.layers.get(layer.key, LayerSetting()).role != "Ignore"
+                   for layer in self.layout.layers)
+
+    def draw_layout(self, fit=False):
+        """Redraw the GDS geometry (on load or role changes), then the circuit overlay."""
+        if not hasattr(self, "view"):
             return
         if self.layout is None:
+            self.view.clear()
             self._blank("Layout", "Load a GDS file")
-            self.layout_axis = None
             return
         from matplotlib.collections import PolyCollection
 
-        old = self.layout_axis
-        limits = None if self._fit_layout or old is None else (old.get_xlim(), old.get_ylim())
-        figure = self.figures["Layout"]
-        figure.clear()
-        axis = figure.add_subplot(111)
-        self.layout_axis = axis
         focus = self._focus_box()
+        self._base_focus = focus
         skipped = []
-        for layer in self.layout.layers:
-            setting = self.project.layers.get(layer.key, LayerSetting())
-            ignored = setting.role == "Ignore"
-            if ignored and (not self.show_ignored.get() or len(layer.polygons) > SMALL_IGNORED_LAYER):
-                continue
-            indices = range(len(layer.polygons))
-            if len(layer.polygons) > LARGE_LAYER:
-                if focus is None:
-                    skipped.append(key_text(layer.key))
-                    continue
-                indices = layer.indices_in(focus)
-            color = ROLE_COLORS[setting.role]
-            axis.add_collection(PolyCollection(
-                [layer.polygons[i] for i in indices], closed=True, facecolor=color, edgecolor=color,
-                linewidths=0.4, alpha=0.12 if ignored else 0.45, zorder=1 if ignored else 2))
-        self._draw_circuit(axis)
-        for probe in self.selected_probes():
-            axis.plot(*probe.hot_points.T, color=HOT_COLOR, linewidth=1.1, alpha=0.8, zorder=3)
-            axis.plot(*probe.cold_points.T, color=COLD_COLOR, linewidth=1.1, alpha=0.8, zorder=3)
-        for key in ("a", "corner"):
-            if key in self.pick_memory:
-                axis.plot(*self.pick_memory[key], marker="x", color=ACCENT, markersize=10, zorder=9)
-        domain = self.project.settings.get("domain")
-        if domain:
-            from matplotlib.patches import Rectangle
 
-            x0, y0, x1, y1 = domain
-            axis.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=ACCENT,
-                                     linestyle="--", linewidth=1.4, zorder=5))
-            axis.annotate("thermal boundary", (x0, y1), fontsize=7, color=ACCENT, xytext=(2, 3),
-                          textcoords="offset points", zorder=8)
-        if "node" in self.pick_memory:
-            position = self.project.node_position(self.pick_memory["node"])
-            if position:
-                axis.plot(*position, marker="o", markersize=14, markerfacecolor="none",
-                          markeredgecolor=ACCENT, zorder=9)
-        axis.set_aspect("equal", adjustable="box")
-        if limits is None:
-            x0, y0, x1, y1 = self.layout.bounds
-            if domain:  # the boundary may extend past the GDS; the background film fills it
-                x0, y0 = min(x0, domain[0]), min(y0, domain[1])
-                x1, y1 = max(x1, domain[2]), max(y1, domain[3])
-            padx, pady = (x1 - x0) * 0.02 + 1e-9, (y1 - y0) * 0.02 + 1e-9
-            axis.set_xlim(x0 - padx, x1 + padx)
-            axis.set_ylim(y0 - pady, y1 + pady)
-            self._fit_layout = False
-        else:
-            axis.set_xlim(*limits[0])
-            axis.set_ylim(*limits[1])
-        title = _plain(self.layout.cell_name)
-        if skipped:
-            title += f"  (layers {', '.join(skipped)} are drawn once the circuit has nodes)"
-        axis.set_title(title)
-        axis.set_xlabel("GDS x")
-        axis.set_ylabel("GDS y")
-        self.canvases["Layout"].draw_idle()
+        def draw(axis):
+            for layer in self.layout.layers:
+                setting = self.project.layers.get(layer.key, LayerSetting())
+                ignored = setting.role == "Ignore"
+                if ignored and (not self.show_ignored.get() or len(layer.polygons) > SMALL_IGNORED_LAYER):
+                    continue
+                indices = range(len(layer.polygons))
+                if len(layer.polygons) > LARGE_LAYER:
+                    if focus is None:
+                        skipped.append(key_text(layer.key))
+                        continue
+                    indices = layer.indices_in(focus)
+                color = ROLE_COLORS[setting.role]
+                axis.add_collection(PolyCollection(
+                    [layer.polygons[i] for i in indices], closed=True, facecolor=color, edgecolor=color,
+                    linewidths=0.4, alpha=0.12 if ignored else 0.45, zorder=1 if ignored else 2))
+            title = _plain(self.layout.cell_name)
+            if skipped:
+                title += f"  (layers {', '.join(skipped)} are drawn once the circuit has nodes)"
+            axis.set_title(title)
+            axis.set_xlabel("GDS x")
+            axis.set_ylabel("GDS y")
+
+        kept = self.view.draw_base(draw, keep_view=not fit)
+        self._hover_key = None
+        if not kept:
+            self.fit_layout()
+        self.draw_overlay(check_focus=False)
+
+    def draw_overlay(self, check_focus=True):
+        """Redraw only the circuit, probes, boundary and pick markers."""
+        if not hasattr(self, "view") or self.view.axis is None or self.layout is None:
+            return
+        if check_focus and self._large_role_layer() and self._focus_box() != self._base_focus:
+            self.draw_layout()
+            return
+
+        def draw(axis):
+            self._draw_circuit(axis)
+            for probe in self.selected_probes():
+                axis.plot(*probe.hot_points.T, color=HOT_COLOR, linewidth=1.1, alpha=0.8, zorder=3)
+                axis.plot(*probe.cold_points.T, color=COLD_COLOR, linewidth=1.1, alpha=0.8, zorder=3)
+            for key in ("a", "corner"):
+                if key in self.pick_memory:
+                    axis.plot(*self.pick_memory[key], marker="x", color=ACCENT, markersize=10, zorder=9)
+            if "proposal" in self.pick_memory:
+                for label, point in zip("AB", self.pick_memory["proposal"]):
+                    axis.plot(*point, marker="o", markersize=12, markerfacecolor="none", markeredgecolor=ACCENT,
+                              markeredgewidth=2, zorder=9)
+                    axis.annotate(label, point, fontsize=9, color=ACCENT, xytext=(7, 7),
+                                  textcoords="offset points", zorder=9)
+            domain = self.project.settings.get("domain")
+            if domain:
+                from matplotlib.patches import Rectangle
+
+                x0, y0, x1, y1 = domain
+                axis.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=ACCENT,
+                                         linestyle="--", linewidth=1.4, zorder=5))
+                axis.annotate("thermal boundary", (x0, y1), fontsize=7, color=ACCENT, xytext=(2, 3),
+                              textcoords="offset points", zorder=8)
+            if "node" in self.pick_memory:
+                position = self.project.node_position(self.pick_memory["node"])
+                if position:
+                    axis.plot(*position, marker="o", markersize=14, markerfacecolor="none",
+                              markeredgecolor=ACCENT, markeredgewidth=2, zorder=9)
+
+        self.view.draw_overlay(draw)
 
     def _draw_circuit(self, axis):
         symbol = self.layout.um(12)
@@ -1551,6 +1738,34 @@ class PadDialog(_FormDialog):
             raise ValueError("A temperature target needs the heater it controls")
         self.pad = Pad(name, values["kind"], _number(self.variables["x"], "x"), _number(self.variables["y"], "y"),
                        waveform, values["heater"])
+        return values
+
+
+class HeaterDialog(_FormDialog):
+    """Confirm a clicked heater: name and the two proposed contacts, all editable."""
+
+    def __init__(self, parent, name, point_a, point_b):
+        self.initial = Heater(name, tuple(point_a), tuple(point_b))
+        self.heater = None
+        super().__init__(parent, "New heater")
+
+    def build(self):
+        heater = self.initial
+        self.add_note("Contacts A and B are marked on the layout. Edit them here, or drag them later.")
+        self.add_entry("Name", "name", heater.name)
+        self.add_entry("Contact A x", "ax", f"{heater.point_a[0]:.8g}")
+        self.add_entry("Contact A y", "ay", f"{heater.point_a[1]:.8g}")
+        self.add_entry("Contact B x", "bx", f"{heater.point_b[0]:.8g}")
+        self.add_entry("Contact B y", "by", f"{heater.point_b[1]:.8g}")
+
+    def collect(self):
+        values = super().collect()
+        name = values["name"].strip()
+        if not name:
+            raise ValueError("The heater needs a name")
+        a = (_number(self.variables["ax"], "Contact A x"), _number(self.variables["ay"], "Contact A y"))
+        b = (_number(self.variables["bx"], "Contact B x"), _number(self.variables["by"], "Contact B y"))
+        self.heater = Heater(name, a, b)
         return values
 
 

@@ -17,9 +17,11 @@ from benes.thermal.model import (
     Waveform,
     build_thermal_grid,
     extract_heater,
+    heater_polygon_at,
     load_gds,
     network_domain,
     simulate_network,
+    suggest_contacts,
 )
 
 __all__ = [
@@ -39,7 +41,9 @@ __all__ = [
     "Waveform",
     "build_thermal_grid",
     "extract_heater",
+    "heater_polygon_at",
     "load_gds",
     "network_domain",
     "simulate_network",
+    "suggest_contacts",
 ]

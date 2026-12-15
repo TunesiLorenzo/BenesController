@@ -19,10 +19,12 @@ from benes.thermal.model import (
     Waveform,
     build_thermal_grid,
     extract_heater,
+    heater_polygon_at,
     load_gds,
     network_domain,
     rasterize_layer,
     simulate_network,
+    suggest_contacts,
 )
 from benes.thermal.project import Project
 
@@ -126,6 +128,110 @@ class HeaterExtractionTests(unittest.TestCase):
     def test_click_off_metal_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "contact A"):
             extract_heater(strip_layout(), Heater("H1", (50, 40), (98, 2)), strip_layers())
+
+
+    def test_hover_finds_the_heater_polygon(self):
+        layout = strip_layout(count=2)
+        self.assertEqual(heater_polygon_at(layout, strip_layers(), (50, 62), 0.5), (HEATER, 1))
+        self.assertEqual(heater_polygon_at(layout, strip_layers(), (50, 5), 1.5), (HEATER, 0))
+        self.assertIsNone(heater_polygon_at(layout, strip_layers(), (50, 30), 1.0))
+
+    def test_one_click_suggests_contacts_on_the_routing_overlaps(self):
+        layout = strip_layout(count=2)
+        a, b = suggest_contacts(layout, strip_layers(), (40, 61))
+        self.assertAlmostEqual(a[0], 2.5, delta=0.5)
+        self.assertAlmostEqual(b[0], 97.5, delta=0.5)
+        self.assertAlmostEqual(a[1], 62, delta=0.5)
+        solution = extract_heater(layout, Heater("H2", a, b), strip_layers())
+        self.assertAlmostEqual(solution.resistance_ohm, RS_HEATER * 22.5, delta=0.01 * RS_HEATER * 22.5)
+
+    def test_one_click_without_routing_uses_the_heater_ends(self):
+        layers = {HEATER: LayerSetting("Heater", heater_material())}
+        a, b = suggest_contacts(strip_layout(), layers, (50, 2), contact_um=3)
+        self.assertLess(a[0], 5)
+        self.assertGreater(b[0], 95)
+        extract_heater(strip_layout(), Heater("H1", a, b), layers, contact_um=3)
+
+    def test_click_beside_any_heater_suggests_nothing(self):
+        with self.assertRaises(ValueError):
+            suggest_contacts(strip_layout(), strip_layers(), (50, 40))
+
+
+class LayoutViewTests(unittest.TestCase):
+    """Click, drag and pan logic of the layout view, driven by synthetic mouse events."""
+
+    def setUp(self):
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from matplotlib.backend_bases import MouseEvent
+        from matplotlib.figure import Figure
+
+        from benes.thermal.layout_view import LayoutView
+
+        class Toolbar:
+            mode = ""
+
+            def push_current(self):
+                pass
+
+            def update(self):
+                pass
+
+        self.MouseEvent = MouseEvent
+        self.figure = Figure(figsize=(4, 4), dpi=100)
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+        self.canvas = FigureCanvasAgg(self.figure)
+        self.view = LayoutView(self.figure, self.canvas, Toolbar())
+        self.view.draw_base(lambda axis: axis.plot([0, 100], [0, 100]), keep_view=False)
+        self.view.axis.set_xlim(0, 100)
+        self.view.axis.set_ylim(0, 100)
+        self.canvas.draw()
+        self.events = []
+        self.view.on_click = lambda point, pixel: self.events.append(("click", point))
+        self.view.on_drag_start = lambda point, pixel: point[0] < 50
+        self.view.on_drag_move = lambda point: self.events.append(("move", point))
+        self.view.on_drag_end = lambda point, moved: self.events.append(("end", moved))
+
+    def mouse(self, name, point, button=1):
+        x, y = self.view.pixel(point)
+        event = self.MouseEvent(name, self.canvas, x, y, button)
+        self.canvas.callbacks.process(name, event)
+
+    def test_click_fires_on_release_only(self):
+        self.mouse("button_press_event", (70, 70))
+        self.assertEqual(self.events, [])
+        self.mouse("button_release_event", (70.2, 70))
+        self.assertEqual(self.events[0][0], "click")
+
+    def test_press_and_move_away_is_not_a_click(self):
+        self.mouse("button_press_event", (70, 70))
+        self.mouse("button_release_event", (90, 70))
+        self.assertEqual(self.events, [])
+
+    def test_drag_moves_the_item(self):
+        self.mouse("button_press_event", (20, 20))
+        self.mouse("motion_notify_event", (30, 25))
+        self.mouse("button_release_event", (30, 25))
+        self.assertEqual([e[0] for e in self.events], ["move", "end"])
+        self.assertTrue(self.events[-1][1])
+
+    def test_right_drag_pans_without_clicking(self):
+        self.mouse("button_press_event", (50, 50), button=3)
+        self.mouse("motion_notify_event", (60, 50), button=3)
+        self.mouse("button_release_event", (60, 50), button=3)
+        np.testing.assert_allclose(self.view.axis.get_xlim(), (-10, 90), atol=0.5)
+        self.assertEqual(self.events, [])
+
+    def test_overlay_is_replaced_not_stacked(self):
+        draw = lambda axis: axis.plot([10], [10], "o")  # noqa: E731
+        self.view.draw_overlay(draw)
+        count = len(self.view.axis.lines)
+        self.view.draw_overlay(draw)
+        self.assertEqual(len(self.view.axis.lines), count)
+        self.view.draw_overlay(None)
+        self.assertEqual(len(self.view.axis.lines), count - 1)
 
 
 class CircuitTests(unittest.TestCase):

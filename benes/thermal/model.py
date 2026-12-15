@@ -483,25 +483,62 @@ def _seed_polygons(layout: LayoutGeometry, keys: Iterable[LayerKey], point: Poin
     return found
 
 
-def extract_heater(
-    layout: LayoutGeometry,
-    heater: Heater,
-    layers: Mapping[LayerKey, LayerSetting],
-    grid_um: float | None = None,
-    contact_um: float = 3.0,
-    max_cells: int = 400_000,
-) -> HeaterSolution:
-    """Solve one heater's resistance and Joule-heat distribution on its own fine grid.
+@dataclass
+class _HeaterRaster:
+    x: np.ndarray
+    y: np.ndarray
+    step: float
+    radius: float
+    sheet: np.ndarray       # heater sheet conductance per square (S)
+    routing: np.ndarray     # routing coverage (bool)
 
-    A contact is the heater/routing overlap region under the click when a Routing
-    layer covers it there; otherwise it is the heater metal within ``contact_um``
-    of the click.
-    """
+    @property
+    def metal(self) -> np.ndarray:
+        return self.sheet > 0
 
-    import scipy.ndimage as ndi
+    def distance(self, point: Point) -> np.ndarray:
+        xx, yy = np.meshgrid(self.x, self.y)
+        return np.hypot(xx - point[0], yy - point[1])
 
-    heater_keys = [key for key, s in layers.items() if s.role == "Heater" and layout.has_layer(key)]
-    routing_keys = [key for key, s in layers.items() if s.role == "Routing" and layout.has_layer(key)]
+
+def _layer_keys(layout: LayoutGeometry, layers: Mapping[LayerKey, LayerSetting], role: str) -> list[LayerKey]:
+    return [key for key, s in layers.items() if s.role == role and layout.has_layer(key)]
+
+
+def heater_polygon_at(layout: LayoutGeometry, layers: Mapping[LayerKey, LayerSetting], point: Point,
+                      tolerance: float = 0.0) -> tuple[LayerKey, int] | None:
+    """The smallest heater-layer polygon under ``point``, or within ``tolerance`` of it."""
+
+    best = None
+    for key in _layer_keys(layout, layers, "Heater"):
+        layer = layout.layer(key)
+        for index in layer.indices_in((point[0], point[1], point[0], point[1]), pad=tolerance):
+            polygon = layer.polygons[index]
+            if not point_in_polygon(point[0], point[1], polygon):
+                if tolerance <= 0 or _distance_to_polygon(point, polygon) > tolerance:
+                    continue
+            b = layer.bboxes[index]
+            area = (b[2] - b[0]) * (b[3] - b[1])
+            if best is None or area < best[0]:
+                best = (area, (key, int(index)))
+    return None if best is None else best[1]
+
+
+def _distance_to_polygon(point: Point, polygon: np.ndarray) -> float:
+    a = polygon
+    b = np.roll(polygon, -1, axis=0)
+    ab = b - a
+    length2 = np.maximum((ab ** 2).sum(axis=1), 1e-30)
+    t = np.clip(((np.asarray(point) - a) * ab).sum(axis=1) / length2, 0, 1)
+    nearest = a + t[:, None] * ab
+    return float(np.min(np.hypot(*(nearest - np.asarray(point)).T)))
+
+
+def _heater_raster(layout, layers, points, name, grid_um, contact_um, max_cells) -> _HeaterRaster:
+    """Rasterise the heater metal (and routing) around the heater the points lie on."""
+
+    heater_keys = _layer_keys(layout, layers, "Heater")
+    routing_keys = _layer_keys(layout, layers, "Routing")
     if not heater_keys:
         raise ValueError("Give at least one GDS layer the Heater role")
     for key in heater_keys:
@@ -510,10 +547,10 @@ def extract_heater(
         raise ValueError("Contact diameter must be positive")
     radius = layout.um(contact_um) / 2
     seeds = []
-    for label, point in (("A", heater.point_a), ("B", heater.point_b)):
+    for label, point in points:
         found = _seed_polygons(layout, heater_keys, point, radius)
         if not found:
-            raise ValueError(f"{heater.name}: contact {label} is not on a heater-layer polygon")
+            raise ValueError(f"{name}: {label} is not on a heater-layer polygon")
         seeds.extend(found)
     chosen = set(seeds)
     box = np.array([np.inf, np.inf, -np.inf, -np.inf])
@@ -564,20 +601,41 @@ def extract_heater(
     ny = int(np.ceil((box[3] + pad - y0) / step))
     sheet = np.zeros((ny, nx))
     for key in heater_keys:
-        setting = layers[key]
+        material = layers[key].material
         mask = rasterize_layer(layout.layer(key), (x0, y0), step, (ny, nx))
-        sheet += mask * setting.material.electrical_conductivity * setting.material.thickness_um * 1e-6
+        sheet += mask * material.electrical_conductivity * material.thickness_um * 1e-6
     routing = np.zeros((ny, nx), dtype=bool)
     for key in routing_keys:
         routing |= rasterize_layer(layout.layer(key), (x0, y0), step, (ny, nx))
     x = x0 + (np.arange(nx) + 0.5) * step
     y = y0 + (np.arange(ny) + 0.5) * step
-    xx, yy = np.meshgrid(x, y)
-    metal = sheet > 0
-    overlap_labels, _ = ndi.label(metal & routing)
+    return _HeaterRaster(x, y, step, radius, sheet, routing)
+
+
+def extract_heater(
+    layout: LayoutGeometry,
+    heater: Heater,
+    layers: Mapping[LayerKey, LayerSetting],
+    grid_um: float | None = None,
+    contact_um: float = 3.0,
+    max_cells: int = 400_000,
+) -> HeaterSolution:
+    """Solve one heater's resistance and Joule-heat distribution on its own fine grid.
+
+    A contact is the heater/routing overlap region under the click when a Routing
+    layer covers it there; otherwise it is the heater metal within ``contact_um``
+    of the click.
+    """
+
+    import scipy.ndimage as ndi
+
+    raster = _heater_raster(layout, layers, (("contact A", heater.point_a), ("contact B", heater.point_b)),
+                            heater.name, grid_um, contact_um, max_cells)
+    metal = raster.metal
+    overlap_labels, _ = ndi.label(metal & raster.routing)
 
     def contact(point, label):
-        near = metal & (np.hypot(xx - point[0], yy - point[1]) <= max(radius, step))
+        near = metal & (raster.distance(point) <= max(raster.radius, raster.step))
         if not near.any():
             raise ValueError(f"{heater.name}: contact {label} does not touch heater metal; "
                              "click closer or increase the contact diameter")
@@ -589,9 +647,60 @@ def extract_heater(
     contact_b = contact(heater.point_b, "B")
     if np.any(contact_a & contact_b):
         raise ValueError(f"{heater.name}: contacts A and B overlap")
-    potential, power, current = _sheet_solve(sheet, contact_a, contact_b)
-    return HeaterSolution(heater, 1.0 / current, x, y, step, power / power.sum(), potential,
-                          contact_a, contact_b)
+    potential, power, current = _sheet_solve(raster.sheet, contact_a, contact_b)
+    return HeaterSolution(heater, 1.0 / current, raster.x, raster.y, raster.step, power / power.sum(),
+                          potential, contact_a, contact_b)
+
+
+def suggest_contacts(
+    layout: LayoutGeometry,
+    layers: Mapping[LayerKey, LayerSetting],
+    point: Point,
+    contact_um: float = 3.0,
+    max_cells: int = 400_000,
+) -> tuple[Point, Point]:
+    """Two contact points for the heater under ``point``.
+
+    Uses the two largest heater/routing overlaps when a Routing layer covers the
+    heater ends; otherwise the two ends of the heater along its long axis.
+    """
+
+    import scipy.ndimage as ndi
+
+    raster = _heater_raster(layout, layers, (("the click", point),), "Heater", None, contact_um, max_cells)
+    labels, _ = ndi.label(raster.metal)
+    distance = raster.distance(point)
+    candidates = np.where(raster.metal, distance, np.inf)
+    nearest = np.unravel_index(np.argmin(candidates), candidates.shape)
+    island = labels == labels[nearest]
+    xx, yy = np.meshgrid(raster.x, raster.y)
+
+    def snap(mask, target):
+        d = np.where(mask, np.hypot(xx - target[0], yy - target[1]), np.inf)
+        r, c = np.unravel_index(np.argmin(d), d.shape)
+        return float(raster.x[c]), float(raster.y[r])
+
+    overlaps, count = ndi.label(island & raster.routing)
+    if count >= 2:
+        sizes = ndi.sum(np.ones_like(overlaps), overlaps, index=range(1, count + 1))
+        best = np.argsort(sizes)[::-1][:2] + 1
+        points = []
+        for label in best:
+            region = overlaps == label
+            centre = (float(xx[region].mean()), float(yy[region].mean()))
+            points.append(snap(region, centre))
+        return tuple(sorted(points))
+    # No routing contacts: use the ends of the island along its principal axis.
+    cells = np.column_stack((xx[island], yy[island]))
+    centre = cells.mean(axis=0)
+    if len(cells) < 2:
+        raise ValueError("The heater is too small for the heater mesh")
+    _, _, vectors = np.linalg.svd(cells - centre, full_matrices=False)
+    axis = vectors[0]
+    projection = (cells - centre) @ axis
+    inset = min(raster.radius, (projection.max() - projection.min()) / 4)
+    ends = (centre + (projection.min() + inset) * axis, centre + (projection.max() - inset) * axis)
+    return tuple(sorted(snap(island, end) for end in ends))
 
 
 # ---------------------------------------------------------------------------
