@@ -10,6 +10,49 @@ No pip packages are required. Tkinter is included in the standard Windows Python
 Physical board control additionally needs the `pyserial` dependency used by the
 sibling VoltageTuner project.
 
+## 2D GDS electro-thermal simulator
+
+The project also includes a separate, hardware-independent simulator:
+
+```powershell
+python -m pip install -e ".[simulator]"
+python thermal_simulator.py
+# or: python -m benes.thermal
+```
+
+Load a GDSII file and choose its top cell. The default **Lumped resistor
+network** mode lets you connect arbitrary resistors between named terminals.
+One named element is the heater: pick its GDS polygon to use the polygon's
+rectangular bounds, or enter its centre, length, and width manually. Only this
+rectangle is spatially meshed, and only its lumped `I^2 R` power enters the 2D
+thermal model; external resistor losses remain outside the thermal domain. The
+mesh bounds are the heater rectangle plus the selected margin. The original
+**Distributed GDS sheet** electrical mode remains available for layouts that
+need spatial voltage and current density.
+
+Enter a rectangular voltage pulse and run the simulation.
+The electrical view shows circuit node voltages, branch currents/powers, and the
+heater Joule-power map; the temperature view provides a time slider and the
+maximum-temperature transient. Results can be exported as a compressed NumPy
+(`.npz`) archive.
+
+The **MZI arm temperature probes** table contains the twelve MZIs mapped from
+the Beneš GDS. Select any combination before running. In lumped mode, the
+cropped thermal domain automatically expands from the heater to contain both
+complete arms of every selected MZI. The temperature view provides heatmap
+playback, the absolute spatial-mean temperature of each hot and cold arm, and
+the differential trace `hot − cold`. These traces are also included in the
+exported archive as `arm_hot_temperature_c`, `arm_cold_temperature_c`, and
+`arm_differential_temperature_c`.
+
+This is a two-dimensional sheet approximation: each raster cell uses the
+assigned film thickness for electrical sheet conductance, lateral thermal
+conductance, and heat capacity. The global substrate heat-transfer coefficient
+models vertical heat loss. Material properties are constant during a run and
+the electrical solution feeds Joule heat into the transient thermal solution.
+It is intended for fast layout exploration rather than sign-off-quality 3D
+multiphysics analysis.
+
 ## Development checks
 
 Run the full standard-library test suite with `python -m unittest discover -v`.
