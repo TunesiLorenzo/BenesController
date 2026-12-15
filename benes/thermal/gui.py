@@ -102,8 +102,17 @@ class ThermalSimulatorApp(tk.Tk):
         self.title("GDS 2D electro-thermal simulator")
         self.geometry("1440x880")
         self.minsize(1000, 640)
+        try:
+            self.state("zoomed")  # Windows: fill the screen without hiding under the taskbar
+        except tk.TclError:
+            pass
         self.configure(background=BG)
         apply_theme(self)
+        style = ttk.Style(self)
+        style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT, rowheight=22)
+        style.configure("Treeview.Heading", background=BG, foreground=TEXT, relief="flat")
+        style.map("Treeview", background=[("selected", WIRE)], foreground=[("selected", TEXT)])
+        style.map("Treeview.Heading", background=[("active", PANEL)])
 
         self.project = Project()
         self.layout: LayoutGeometry | None = None
@@ -183,15 +192,26 @@ class ThermalSimulatorApp(tk.Tk):
         return variable
 
     def _build_ui(self):
-        body = ttk.Panedwindow(self, orient="horizontal")
+        # The status bar is packed first so the body can never push it off the window.
+        status = ttk.Frame(self, padding=(10, 5))
+        status.pack(fill="x", side="bottom")
+        self.status_var = tk.StringVar()
+        ttk.Label(status, textvariable=self.status_var).pack(side="left", fill="x", expand=True)
+        self.summary_var = tk.StringVar()
+        ttk.Label(status, textvariable=self.summary_var, foreground=ACCENT).pack(side="right")
+
+        # A plain grid, not a Panedwindow: a scrolled column only requests its width after the
+        # first layout pass, so a pane would start collapsed to 1 px and hide every control.
+        body = ttk.Frame(self)
         body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
         scroller = VerticalScrolledFrame(body)
-        scroller.configure(width=390)
-        body.add(scroller, weight=0)
+        scroller.grid(row=0, column=0, sticky="ns")
         controls = scroller.content
         controls.configure(padding=10)
         self.views = ttk.Notebook(body)
-        body.add(self.views, weight=1)
+        self.views.grid(row=0, column=1, sticky="nsew")
 
         box = self._section(controls, "1. Layout and setup")
         self._buttons(box, ("Load GDS...", self.load_dialog))
@@ -279,13 +299,6 @@ class ThermalSimulatorApp(tk.Tk):
         self.cancel_button.pack(fill="x", pady=(0, 6))
         self.progress = ttk.Progressbar(controls, style="Activity.Horizontal.TProgressbar", maximum=100)
         self.progress.pack(fill="x")
-
-        status = ttk.Frame(self, padding=(10, 5))
-        status.pack(fill="x", side="bottom")
-        self.status_var = tk.StringVar()
-        ttk.Label(status, textvariable=self.status_var).pack(side="left", fill="x", expand=True)
-        self.summary_var = tk.StringVar()
-        ttk.Label(status, textvariable=self.summary_var, foreground=ACCENT).pack(side="right")
 
     def _build_plots(self):
         try:
