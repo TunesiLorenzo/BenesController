@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import threading
+import time
 import tkinter as tk
 import warnings
 from pathlib import Path
@@ -38,13 +39,16 @@ from benes.thermal.model import (
     SimulationCancelled,
     ThermalGrid,
     Waveform,
+    build_handle_grid,
     build_thermal_grid,
     extract_heater,
     load_gds,
     network_domain,
     heater_polygon_at,
     simulate_network,
+    handle_layer_thicknesses,
     suggest_contacts,
+    thermal_grid_shape,
 )
 from benes.thermal.layout_view import LayoutView
 from benes.thermal.project import DEFAULT_SETTINGS, Project, default_setting, key_text
@@ -55,6 +59,29 @@ warnings.filterwarnings("ignore", message="constrained_layout not applied becaus
 
 ROLE_COLORS = {"Heater": "#ff9f43", "Routing": "#c8b26a", "Passive": "#3fb7a5", "Trench": "#b197fc",
                "Ignore": "#6c7a90"}
+MAP_TOP, MAP_HANDLE = "Map: top sheet", "Map: handle top"
+SCALE_LOG, SCALE_LINEAR = "Colour: log ΔT", "Colour: linear T"
+LOG_DECADES = 4   # the log map spans peak ΔT down to 1e-4 of it
+
+
+def _map_norm(scale, ambient_c, peak_c):
+    """Colour normalisation and colour-bar label of a temperature map.
+
+    A linear scale makes the few-micron hot core the only visible feature; the log scale of the
+    rise above ambient also shows the diffusion halo and the slow handle heating.
+    """
+    from matplotlib.colors import LogNorm, Normalize
+
+    rise = max(peak_c - ambient_c, 1e-6)
+    if scale == SCALE_LOG:
+        return (LogNorm(vmin=rise * 10.0 ** -LOG_DECADES, vmax=rise, clip=True),
+                f"ΔT above {ambient_c:g} °C (K, log)")
+    return Normalize(vmin=ambient_c, vmax=ambient_c + rise), "Temperature (°C)"
+
+
+def _map_data(scale, frame, ambient_c):
+    """The values a map shows: the rise above ambient on the log scale (kept positive), else T."""
+    return np.maximum(frame - ambient_c, 1e-30) if scale == SCALE_LOG else frame
 PAD_COLORS = {"Drive": "#ff6b6b", "Ground": "#4dabf7", "Node": "#c0c8d4"}
 HOT_COLOR, COLD_COLOR = "#ff6b6b", "#4dabf7"
 FOCUS_PAD_UM = 300.0
@@ -134,6 +161,9 @@ class ThermalSimulatorApp(tk.Tk):
         self._cancel = threading.Event()
         self._animation_after = None
         self._temperature_image = None
+        self._live_image = None
+        self._live_pending = False
+        self.result_handle = None
         self._electrical_text = None
         self._time_markers = ()
         self._electrical_markers = ()
@@ -285,11 +315,29 @@ class ThermalSimulatorApp(tk.Tk):
         self.ambient_c = self._entry_row(box, "Ambient (°C)", settings["ambient_c"])
         self.substrate_h = self._entry_row(box, "Substrate h (W/m² K)", settings["substrate_h"])
         self.frame_count = self._entry_row(box, "Map frames kept", settings["frames"])
+        for variable in (self.thermal_grid, self.margin_um):
+            variable.trace_add("write", self._schedule_box_redraw)
         self.start_steady = tk.BooleanVar(value=settings["start_steady"])
         ttk.Checkbutton(box, text="Start from the steady state of the t = 0 drive",
                         variable=self.start_steady).pack(anchor="w", pady=(4, 0))
-        ttk.Label(box, wraplength=350, text="Substrate h models the vertical loss, ≈ k/t of the oxide under the "
-                  "heater (1.4 W/m K / 2 µm ≈ 7e5). Calibrate it against a measured heater response.").pack(anchor="w")
+        ttk.Label(box, wraplength=350, text="Substrate h is the oxide under the heater level, ≈ k/t "
+                  "(1.4 W/m K / 4.5 µm ≈ 3.1e5). Without the handle it leads straight to the ambient; with it, "
+                  "into the top of the handle. Calibrate it against a measured heater response.").pack(anchor="w")
+        ttk.Separator(box).pack(fill="x", pady=6)
+        self.handle_enabled = tk.BooleanVar(value=settings["handle_enabled"])
+        ttk.Checkbutton(box, text="Silicon handle under the oxide (slow, long-range heat)",
+                        variable=self.handle_enabled, command=self._schedule_box_redraw).pack(anchor="w")
+        self.handle_button = ttk.Button(box, command=self.edit_handle)
+        self.handle_button.pack(fill="x", pady=(4, 0))
+        self.handle_grid = self._entry_row(box, "Handle grid (µm)", settings["handle_grid_um"])
+        self.handle_margin = self._entry_row(box, "Handle margin around the box (µm)", settings["handle_margin_um"])
+        self.mount_h = self._entry_row(box, "Mount h, handle bottom (W/m² K)", settings["mount_h"])
+        self.trench_depth = self._entry_row(box, "Trench depth into the handle (µm)", settings["trench_depth_um"])
+        for variable in (self.handle_grid, self.handle_margin):
+            variable.trace_add("write", self._schedule_box_redraw)
+        ttk.Label(box, wraplength=350, text="The handle is meshed in sublayers (5, 10, 20 … µm) on its own coarse "
+                  "grid, wider than the thermal box by the margin; its sides are insulated. Mount h couples its "
+                  "bottom to the ambient (0 = insulated). Trench layers cut into it to the given depth.").pack(anchor="w")
 
         box = self._section(controls, "6. MZI arm probes")
         self.probe_tree = self._tree(box, (("name", "MZI", 110), ("device", "Heater", 80)), height=6,
@@ -350,6 +398,16 @@ class ThermalSimulatorApp(tk.Tk):
             if page == "Temperature":
                 self.play_button = ttk.Button(timeline, text="Play", command=self.toggle_playback)
                 self.play_button.pack(side="left")
+                self.map_choice = tk.StringVar(value=MAP_TOP)
+                self.map_combo = ttk.Combobox(timeline, textvariable=self.map_choice, values=(MAP_TOP,),
+                                              state="readonly", width=16)
+                self.map_combo.pack(side="left", padx=(8, 0))
+                self.map_combo.bind("<<ComboboxSelected>>", lambda _event: self.draw_temperature())
+                self.map_scale = tk.StringVar(value=SCALE_LOG)
+                scale_combo = ttk.Combobox(timeline, textvariable=self.map_scale, values=(SCALE_LOG, SCALE_LINEAR),
+                                           state="readonly", width=16)
+                scale_combo.pack(side="left", padx=(8, 0))
+                scale_combo.bind("<<ComboboxSelected>>", lambda _event: self.draw_temperature())
             scale = ttk.Scale(timeline, variable=self.time_var, from_=0, to=0, command=self.show_frame)
             scale.pack(fill="x", side="left", expand=True, padx=8)
             self.scales.append(scale)
@@ -468,11 +526,15 @@ class ThermalSimulatorApp(tk.Tk):
             "substrate_h": self.substrate_h.get(), "frames": self.frame_count.get(),
             "start_steady": bool(self.start_steady.get()),
             "domain": self.project.settings.get("domain"),
+            "handle_enabled": bool(self.handle_enabled.get()),
+            "handle_grid_um": self.handle_grid.get(), "handle_margin_um": self.handle_margin.get(),
+            "mount_h": self.mount_h.get(), "trench_depth_um": self.trench_depth.get(),
         }
         if validate:
             labels = {"thermal_grid_um": "Thermal grid", "margin_um": "Margin", "contact_um": "Contact diameter",
                       "total_us": "Total time", "step_us": "Time step", "ambient_c": "Ambient",
-                      "substrate_h": "Substrate h", "frames": "Map frames"}
+                      "substrate_h": "Substrate h", "frames": "Map frames", "handle_grid_um": "Handle grid",
+                      "handle_margin_um": "Handle margin", "mount_h": "Mount h", "trench_depth_um": "Trench depth"}
             for key, label in labels.items():
                 values[key] = _number(tk.StringVar(value=values[key]), label)
             values["frames"] = int(values["frames"])
@@ -485,9 +547,12 @@ class ThermalSimulatorApp(tk.Tk):
                               ("electrical_grid_um", self.electrical_grid), ("contact_um", self.contact_um),
                               ("total_us", self.total_us), ("step_us", self.step_us),
                               ("ambient_c", self.ambient_c), ("substrate_h", self.substrate_h),
-                              ("frames", self.frame_count)):
+                              ("frames", self.frame_count), ("handle_grid_um", self.handle_grid),
+                              ("handle_margin_um", self.handle_margin), ("mount_h", self.mount_h),
+                              ("trench_depth_um", self.trench_depth)):
             variable.set(str(merged[key]))
         self.start_steady.set(bool(merged["start_steady"]))
+        self.handle_enabled.set(bool(merged["handle_enabled"]))
         self.refresh_domain()
 
     # -------------------------------------------------------------- tables
@@ -510,6 +575,9 @@ class ThermalSimulatorApp(tk.Tk):
         b = self.project.background
         self.background_button.configure(
             text=f"Background film: {b.name}, {b.thickness_um:g} µm, k {b.thermal_conductivity:g} W/m K")
+        h = self.project.handle
+        self.handle_button.configure(
+            text=f"Handle: {h.name}, {h.thickness_um:g} µm, k {h.thermal_conductivity:g} W/m K")
 
     def refresh_heaters(self):
         self.heater_tree.delete(*self.heater_tree.get_children())
@@ -580,6 +648,15 @@ class ThermalSimulatorApp(tk.Tk):
         self.wait_window(dialog)
         if dialog.setting is not None:
             self.project.background = dialog.setting.material
+            self._model_changed(heaters=False)
+            self.refresh_layers()
+
+    def edit_handle(self):
+        dialog = LayerDialog(self, None, LayerSetting("Passive", self.project.handle), background=True,
+                             title="Silicon handle")
+        self.wait_window(dialog)
+        if dialog.setting is not None:
+            self.project.handle = dialog.setting.material
             self._model_changed(heaters=False)
             self.refresh_layers()
 
@@ -850,19 +927,84 @@ class ThermalSimulatorApp(tk.Tk):
     def clear_domain(self):
         self.set_domain(None)
 
-    def refresh_domain(self):
-        box = self.project.settings.get("domain")
-        if not box:
-            text = "No boundary drawn: the mesh covers the heaters and selected probes plus the margin."
+    def computational_box(self):
+        """The thermal mesh the next run uses: ``(x0, y0, x1, y1, drawn, shape)``, or None if unknown.
+
+        ``drawn`` is True for a drawn boundary, False for the automatic box (heaters, selected
+        probes and the margin). The box is rounded up to whole grid cells; ``shape`` is
+        (rows, columns), or None when the thermal grid entry is not a positive number.
+        """
+        if self.layout is None:
+            return None
+        domain = self.project.settings.get("domain")
+        if domain:
+            bounds, drawn = tuple(domain), True
         else:
-            x0, y0, x1, y1 = box
-            text = f"Boundary x {x0:.1f} … {x1:.1f}, y {y0:.1f} … {y1:.1f}  ({x1 - x0:.0f} × {y1 - y0:.0f} GDS units)"
+            solutions = [self.solutions.get(h.name) for h in self.project.heaters]
+            if not solutions or any(s is None for s in solutions):
+                return None
             try:
-                cells = (x1 - x0) * (y1 - y0) / self.layout.um(float(self.thermal_grid.get())) ** 2
-                text += f", about {cells:,.0f} cells"
-            except (ValueError, AttributeError, ZeroDivisionError):
-                pass
+                margin = self.layout.um(float(self.margin_um.get()))
+            except ValueError:
+                return None
+            bounds, drawn = network_domain(solutions, self.selected_probes(), margin), False
+        x0, y0, x1, y1 = map(float, bounds)
+        try:
+            step = self.layout.um(float(self.thermal_grid.get()))
+        except ValueError:
+            step = 0.0
+        if not step > 0:
+            return x0, y0, x1, y1, drawn, None
+        rows, cols = thermal_grid_shape(bounds, step)
+        return x0, y0, x0 + cols * step, y0 + rows * step, drawn, (rows, cols)
+
+    def refresh_domain(self):
+        box = self.computational_box()
+        if box is None:
+            text = ("No boundary drawn: the mesh covers the heaters and selected probes plus the margin "
+                    "(shown once the heaters are solved).")
+        else:
+            x0, y0, x1, y1, drawn, shape = box
+            text = ("Boundary" if drawn else "Automatic box (heaters + selected probes + margin)")
+            text += f": x {x0:.1f} … {x1:.1f}, y {y0:.1f} … {y1:.1f}  ({x1 - x0:.0f} × {y1 - y0:.0f} GDS units)"
+            if shape is not None:
+                text += f", {shape[1]} × {shape[0]} = {shape[0] * shape[1]:,} cells"
+            handle = self.handle_box(box)
+            if handle is not None:
+                hx0, hy0, hx1, hy1, (layers, rows, cols) = handle
+                text += (f"\nHandle: {hx1 - hx0:.0f} × {hy1 - hy0:.0f} GDS units, "
+                         f"{cols} × {rows} × {layers} sublayers = {layers * rows * cols:,} cells")
         self.domain_label.configure(text=text)
+
+    def handle_box(self, box=None):
+        """The handle mesh around the computational box: ``(x0, y0, x1, y1, (layers, rows, cols))``."""
+        if not self.handle_enabled.get():
+            return None
+        box = box or self.computational_box()
+        if box is None:
+            return None
+        try:
+            step = self.layout.um(float(self.handle_grid.get()))
+            margin = self.layout.um(float(self.handle_margin.get()))
+            layers = len(handle_layer_thicknesses(self.project.handle.thickness_um))
+        except ValueError:
+            return None
+        if not step > 0 or margin < 0:
+            return None
+        x0, y0, x1, y1 = box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin
+        rows, cols = thermal_grid_shape((x0, y0, x1, y1), step)
+        return x0, y0, x0 + cols * step, y0 + rows * step, (layers, rows, cols)
+
+    def _schedule_box_redraw(self, *_args):
+        """Margin, grid or probe edits move the box; redraw once typing pauses."""
+        if getattr(self, "_box_redraw", None):
+            self.after_cancel(self._box_redraw)
+        self._box_redraw = self.after(250, self._redraw_box)
+
+    def _redraw_box(self):
+        self._box_redraw = None
+        self.refresh_domain()
+        self.draw_overlay()
 
     # ------------------------------------------------------------- picking
     @property
@@ -1235,6 +1377,7 @@ class ThermalSimulatorApp(tk.Tk):
         """Redraw only the circuit, probes, boundary and pick markers."""
         if not hasattr(self, "view") or self.view.axis is None or self.layout is None:
             return
+        self.refresh_domain()  # heaters, probes and the boundary all move the computational box
         if check_focus and self._large_role_layer() and self._focus_box() != self._base_focus:
             self.draw_layout()
             return
@@ -1253,15 +1396,25 @@ class ThermalSimulatorApp(tk.Tk):
                               markeredgewidth=2, zorder=9)
                     axis.annotate(label, point, fontsize=9, color=ACCENT, xytext=(7, 7),
                                   textcoords="offset points", zorder=9)
-            domain = self.project.settings.get("domain")
-            if domain:
+            box = self.computational_box()
+            if box is not None:
                 from matplotlib.patches import Rectangle
 
-                x0, y0, x1, y1 = domain
+                x0, y0, x1, y1, drawn, shape = box
                 axis.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=ACCENT,
-                                         linestyle="--", linewidth=1.4, zorder=5))
-                axis.annotate("thermal boundary", (x0, y1), fontsize=7, color=ACCENT, xytext=(2, 3),
+                                         linestyle="--" if drawn else ":", linewidth=1.4, zorder=5))
+                label = "thermal boundary" if drawn else "computational box (auto)"
+                if shape is not None:
+                    label += f"  {shape[1]} × {shape[0]} cells"
+                axis.annotate(label, (x0, y1), fontsize=7, color=ACCENT, xytext=(2, 3),
                               textcoords="offset points", zorder=8)
+                handle = self.handle_box(box)
+                if handle is not None:
+                    hx0, hy0, hx1, hy1, (layers, rows, cols) = handle
+                    axis.add_patch(Rectangle((hx0, hy0), hx1 - hx0, hy1 - hy0, fill=False, edgecolor="#4dabf7",
+                                             linestyle="-.", linewidth=1.2, zorder=5))
+                    axis.annotate(f"handle  {cols} × {rows} × {layers}", (hx0, hy1), fontsize=7, color="#4dabf7",
+                                  xytext=(2, 3), textcoords="offset points", zorder=8)
             if "node" in self.pick_memory:
                 position = self.project.node_position(self.pick_memory["node"])
                 if position:
@@ -1322,6 +1475,11 @@ class ThermalSimulatorApp(tk.Tk):
                                      self.project.pads, self.project.resistors)
             if not circuit.channels:
                 raise ValueError("Add at least one Drive pad with a waveform")
+            if all(pad.waveform.kind == "off" for pad in circuit.channels):
+                raise ValueError("Every Drive pad is Off (0 V): no heater gets any power, so the whole map would "
+                                 "stay at the ambient temperature.\n\nSelect the drive pads (V1 … V12) in the pad "
+                                 "table and click 'Set waveform of selected...' to give them a voltage, step, "
+                                 "square wave or temperature target.")
             probes = self.selected_probes()
             bounds = settings["domain"] or network_domain(solutions, probes, self.layout.um(settings["margin_um"]))
             _check_inside(bounds, solutions, probes)
@@ -1330,6 +1488,7 @@ class ThermalSimulatorApp(tk.Tk):
             return
         self.project.settings = settings
         layers, background, layout = dict(self.project.layers), self.project.background, self.layout
+        handle_material = self.project.handle
         heaters = list(self.project.heaters)
         self._running = True
         self._cancel.clear()
@@ -1346,24 +1505,84 @@ class ThermalSimulatorApp(tk.Tk):
         def worker():
             try:
                 grid = build_thermal_grid(layout, layers, background, bounds, settings["thermal_grid_um"])
-                self.after(0, lambda: self._set_status(
-                    f"Thermal grid {grid.shape[1]} x {grid.shape[0]}: factorising..."))
+                handle = None
+                if settings["handle_enabled"]:
+                    handle = build_handle_grid(layout, layers, handle_material, bounds, settings["handle_grid_um"],
+                                               settings["handle_margin_um"], settings["trench_depth_um"],
+                                               settings["mount_h"])
+                extra = "" if handle is None else (
+                    f" + handle {handle.shape[1]} x {handle.shape[0]} x {handle.layers}")
+                self.after(0, lambda: (self._set_status(
+                    f"Thermal grid {grid.shape[1]} x {grid.shape[0]}{extra}: factorising..."),
+                    self._start_live(grid, heaters, settings["ambient_c"])))
+                last = [0.0]
+
+                def live(t, rise):
+                    # Throttled: at most ~4 redraws a second, and never queue one behind another.
+                    now = time.monotonic()
+                    if self._live_pending or now - last[0] < 0.25:
+                        return
+                    last[0] = now
+                    self._live_pending = True
+                    frame = rise.reshape(grid.shape) + settings["ambient_c"]   # a new array: safe to hand over
+                    self.after(0, lambda: self._show_live(frame, t))
+
                 result = simulate_network(
                     grid, solutions, circuit, settings["total_us"] * 1e-6, settings["step_us"] * 1e-6,
                     settings["ambient_c"], settings["substrate_h"], probes, settings["frames"],
-                    settings["start_steady"], progress=progress, cancelled=self._cancel.is_set)
+                    settings["start_steady"], progress=progress, cancelled=self._cancel.is_set, live=live,
+                    handle=handle)
             except SimulationCancelled:
                 self.after(0, lambda: self._finish_run(None, None, None, heaters, "Simulation cancelled"))
                 return
             except Exception as exc:
                 self.after(0, lambda error=exc: self._finish_run(None, None, None, heaters, error))
                 return
-            self.after(0, lambda: self._finish_run(result, grid, circuit, heaters, None))
+            self.after(0, lambda: self._finish_run(result, grid, circuit, heaters, None, handle))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_run(self, result, grid, circuit, heaters, error):
+    def _start_live(self, grid, heaters, ambient_c):
+        """Show the thermal box on the Temperature tab and refresh it while the run integrates."""
+        self._clear_result()
+        figure = self.figures["Temperature"]
+        figure.clear()
+        axis = figure.add_subplot(1, 1, 1)
+        self._temperature_image = None   # playback must not touch the live map
+        scale = self.map_scale.get()
+        norm, label = _map_norm(scale, ambient_c, ambient_c + 1e-3)
+        start = np.full(grid.shape, ambient_c, dtype=np.float32)
+        self._live_image = axis.imshow(_map_data(scale, start, ambient_c), origin="lower", extent=grid.extent,
+                                       cmap="inferno", interpolation="nearest", norm=norm)
+        self._live_colorbar = figure.colorbar(self._live_image, ax=axis, label=label, shrink=0.7)
+        for heater in heaters:
+            axis.plot(*np.array((heater.point_a, heater.point_b)).T, color="#9be7ff", linewidth=0.6, alpha=0.6)
+        axis.set_aspect("equal", adjustable="box")
+        axis.set_xlabel("GDS x")
+        axis.set_ylabel("GDS y")
+        axis.set_title(f"Live, computational box {grid.shape[1]} × {grid.shape[0]} cells: factorising...")
+        self._live_axis, self._live_ambient = axis, ambient_c
+        self._live_pending = False
+        self.canvases["Temperature"].draw_idle()
+        self.views.select(self.plot_pages["Temperature"])
+
+    def _show_live(self, frame, time_s):
+        self._live_pending = False
+        if not self._running or self._live_image is None:
+            return
+        peak = float(frame.max())
+        scale = self.map_scale.get()
+        norm, label = _map_norm(scale, self._live_ambient, peak)
+        self._live_image.set_data(_map_data(scale, frame, self._live_ambient))
+        self._live_image.set_norm(norm)
+        self._live_colorbar.set_label(label)
+        self._live_axis.set_title(f"Live: t = {time_s * 1e6:.6g} µs, peak {peak:.2f} °C "
+                                  f"(ΔT {peak - self._live_ambient:.3g} K)")
+        self.canvases["Temperature"].draw_idle()
+
+    def _finish_run(self, result, grid, circuit, heaters, error, handle=None):
         self._running = False
+        self._live_image = None
         self.run_button.configure(state="normal")
         self.cancel_button.configure(state="disabled")
         if error is not None:
@@ -1375,6 +1594,10 @@ class ThermalSimulatorApp(tk.Tk):
                 messagebox.showerror("Simulation failed", str(error), parent=self)
             return
         self.result, self.result_grid, self.result_circuit = result, grid, circuit
+        self.result_handle = handle
+        self.map_combo.configure(values=(MAP_TOP, MAP_HANDLE) if handle is not None else (MAP_TOP,))
+        if handle is None:
+            self.map_choice.set(MAP_TOP)
         self.result_heaters = heaters
         self.progress.configure(value=100)
         hottest = int(np.argmax(result.heater_temperature_c.max(axis=1)))
@@ -1392,6 +1615,14 @@ class ThermalSimulatorApp(tk.Tk):
         t = self.result.frame_times_s[frame_index]
         return int(np.argmin(np.abs(self.result.times_s - t)))
 
+    def _map_source(self):
+        """Frames, extent and title of the map chosen under the Temperature tab."""
+        result = self.result
+        handle = self.result_handle
+        if result.handle_frames is not None and handle is not None and self.map_choice.get() == MAP_HANDLE:
+            return result.handle_frames, handle.extent, "Handle top"
+        return result.frames, self.result_grid.extent, "Temperature"
+
     def draw_temperature(self):
         result, grid = self.result, self.result_grid
         if result is None:
@@ -1404,10 +1635,13 @@ class ThermalSimulatorApp(tk.Tk):
         heater_ax = figure.add_subplot(layout[0, 1])
         arm_ax = figure.add_subplot(layout[1, 1], sharex=heater_ax)
         drive_ax = figure.add_subplot(layout[2, 1], sharex=heater_ax)
+        frames, extent, _ = self._map_source()
+        scale = self.map_scale.get()
+        norm, label = _map_norm(scale, result.ambient_c, float(frames.max()))
         self._temperature_image = map_ax.imshow(
-            result.frames[0], origin="lower", extent=grid.extent, cmap="inferno", interpolation="nearest",
-            vmin=result.ambient_c, vmax=max(result.peak_temperature_c, result.ambient_c + 1e-6))
-        figure.colorbar(self._temperature_image, ax=map_ax, label="Temperature (°C)", shrink=0.7)
+            _map_data(scale, frames[0], result.ambient_c), origin="lower", extent=extent, cmap="inferno",
+            interpolation="nearest", norm=norm)
+        figure.colorbar(self._temperature_image, ax=map_ax, label=label, shrink=0.7)
         for heater in self.result_heaters:
             map_ax.plot(*np.array((heater.point_a, heater.point_b)).T, color="#9be7ff", linewidth=0.6, alpha=0.6)
         for probe_name in result.arm_traces:
@@ -1509,8 +1743,9 @@ class ThermalSimulatorApp(tk.Tk):
             return
         index = min(len(result.frame_times_s) - 1, max(0, int(round(float(value)))))
         time_us = result.frame_times_s[index] * 1e6
-        self._temperature_image.set_data(result.frames[index])
-        self._temperature_axis.set_title(f"Temperature at {time_us:.6g} µs")
+        frames, _, name = self._map_source()
+        self._temperature_image.set_data(_map_data(self.map_scale.get(), frames[index], result.ambient_c))
+        self._temperature_axis.set_title(f"{name} at {time_us:.6g} µs")
         self.frame_time_var.set(f"{time_us:.6g} µs  (frame {index + 1}/{len(result.frame_times_s)})")
         for marker in self._time_markers:
             marker.set_xdata([time_us, time_us])
@@ -1564,6 +1799,7 @@ class ThermalSimulatorApp(tk.Tk):
 
     def export_results_path(self, path: Path):
         result, grid = self.result, self.result_grid
+        handle = self.result_handle
         traces = list(result.arm_traces.values())
         empty = np.empty((0, len(result.times_s)))
         try:
@@ -1579,6 +1815,11 @@ class ThermalSimulatorApp(tk.Tk):
                 arm_differential_temperature_c=np.stack([t.differential_temperature_c for t in traces])
                 if traces else empty,
                 steady_matrix_k_per_w=result.steady_matrix if result.steady_matrix is not None else np.empty((0, 0)),
+                handle_x=handle.x if handle is not None else np.empty(0),
+                handle_y=handle.y if handle is not None else np.empty(0),
+                handle_sublayer_thickness_m=handle.thickness_m if handle is not None else np.empty(0),
+                handle_top_temperature_c=result.handle_frames if result.handle_frames is not None
+                else np.empty((0, 0, 0)),
                 setup=self.project.to_json(),
                 notes=json.dumps({
                     "heater_temperature": "Joule-power-weighted mean over each heater",
@@ -1698,7 +1939,8 @@ class WaveformFields:
     """Waveform controls shared by the pad and waveform dialogs."""
 
     def __init__(self, dialog: _FormDialog, waveform: Waveform):
-        self.kind, _, combo = dialog.add_combo("Waveform", "kind", WAVEFORM_LABELS[waveform.kind],
+        # Own key: the pad dialog's "kind" field is the pad kind (Drive / Ground / Node).
+        self.kind, _, combo = dialog.add_combo("Waveform", "waveform", WAVEFORM_LABELS[waveform.kind],
                                                WAVEFORM_LABELS.values())
         self.value, self.value_label, self.value_entry = dialog.add_entry("Value", "value", f"{waveform.value:g}")
         self.high, self.high_label, self.high_entry = dialog.add_entry("High (V)", "high", f"{waveform.high:g}")
@@ -1839,10 +2081,10 @@ class ResistorDialog(_FormDialog):
 
 
 class LayerDialog(_FormDialog):
-    def __init__(self, parent, key, setting: LayerSetting, background=False):
+    def __init__(self, parent, key, setting: LayerSetting, background=False, title=None):
         self.key, self.initial, self.is_background = key, setting, background
         self.setting = None
-        super().__init__(parent, "Background film" if background else f"Layer {key[0]}/{key[1]}")
+        super().__init__(parent, title or ("Background film" if background else f"Layer {key[0]}/{key[1]}"))
 
     def build(self):
         setting = self.initial

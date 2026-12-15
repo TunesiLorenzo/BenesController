@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 
 from benes.thermal.model import (
+    DEFAULT_HANDLE,
     DEFAULT_ROLE_MATERIAL,
     MATERIAL_PRESETS,
     Heater,
@@ -28,6 +29,12 @@ DEFAULT_SETTINGS = {
     "frames": 101,
     "start_steady": False,
     "domain": None,
+    # Silicon handle under the oxide (off: the oxide loses heat straight to the ambient).
+    "handle_enabled": False,
+    "handle_grid_um": 20.0,
+    "handle_margin_um": 1000.0,
+    "mount_h": 1e5,
+    "trench_depth_um": 0.0,
 }
 
 
@@ -57,6 +64,7 @@ class Project:
     resistors: list[Resistor] = field(default_factory=list)
     settings: dict = field(default_factory=lambda: dict(DEFAULT_SETTINGS))
     probes: list[str] = field(default_factory=list)
+    handle: Material = DEFAULT_HANDLE
 
     def node_names(self) -> list[str]:
         nodes = [pad.name for pad in self.pads]
@@ -87,6 +95,7 @@ class Project:
             "resistors": [r.to_dict() for r in self.resistors],
             "settings": self.settings,
             "probes": list(self.probes),
+            "handle": self.handle.to_dict(),
         }
         return json.dumps(data, indent=2)
 
@@ -108,4 +117,5 @@ class Project:
             [Pad.from_dict(p) for p in data.get("pads", [])],
             [Resistor.from_dict(r) for r in data.get("resistors", [])],
             settings, list(data.get("probes", [])),
+            Material.from_dict(data["handle"]) if data.get("handle") else DEFAULT_HANDLE,
         )

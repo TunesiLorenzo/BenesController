@@ -275,17 +275,15 @@ def rasterize_layer(layer: LayerGeometry, origin: Point, step: float, shape: tup
 # ---------------------------------------------------------------------------
 
 @dataclass
-class ThermalGrid:
+class _UniformGrid:
     x: np.ndarray            # cell centres, GDS units
     y: np.ndarray
     step: float              # GDS units
     unit_m: float
-    sheet_conductance: np.ndarray   # sum of k * t per cell [W/K]
-    areal_capacity: np.ndarray      # sum of rho * cp * t per cell [J/(m^2 K)]
 
     @property
     def shape(self) -> tuple[int, int]:
-        return self.sheet_conductance.shape
+        return len(self.y), len(self.x)
 
     @property
     def step_m(self) -> float:
@@ -304,6 +302,120 @@ class ThermalGrid:
         x0, y0 = self.origin
         return (np.floor((np.asarray(y) - y0) / self.step).astype(np.int64),
                 np.floor((np.asarray(x) - x0) / self.step).astype(np.int64))
+
+
+@dataclass
+class ThermalGrid(_UniformGrid):
+    """The top sheet: oxide stack plus every enabled layer, on a fine grid."""
+
+    sheet_conductance: np.ndarray   # sum of k * t per cell [W/K]
+    areal_capacity: np.ndarray      # sum of rho * cp * t per cell [J/(m^2 K)]
+
+
+@dataclass
+class HandleGrid(_UniformGrid):
+    """The silicon handle under the oxide: graded sublayers on a coarse lateral grid.
+
+    Sublayer ``l`` is ``thickness_m[l]`` thick; its cells hold the conductivity and the
+    volumetric heat capacity, lowered where a deep trench cuts into the handle. The bottom
+    of the last sublayer reaches the ambient through ``mount_h`` (0 = insulated).
+    """
+
+    thickness_m: np.ndarray              # (layers,)
+    conductivity: np.ndarray             # (layers, ny, nx) W/(m K)
+    volumetric_capacity: np.ndarray      # (layers, ny, nx) J/(m^3 K)
+    mount_h: float
+
+    @property
+    def layers(self) -> int:
+        return len(self.thickness_m)
+
+    @property
+    def cells(self) -> int:
+        return self.layers * len(self.x) * len(self.y)
+
+
+DEFAULT_HANDLE = Material("Silicon handle", 1e-4, 148.0, 2329.0, 700.0, 725.0)
+
+
+def handle_layer_thicknesses(total_um: float, first_um: float = 5.0, ratio: float = 2.0) -> list[float]:
+    """Sublayers that double in thickness downward: thin where the heat enters, coarse below.
+
+    The last sublayer takes what is left rather than leaving a sliver (725 um: 5, 10, 20, 40,
+    80, 160, 410).
+    """
+
+    if not (np.isfinite(total_um) and total_um > 0 and first_um > 0 and ratio >= 1):
+        raise ValueError("The handle needs a positive thickness")
+    layers, remaining, dz = [], float(total_um), float(first_um)
+    while remaining > 1e-9:
+        if remaining <= dz * (1 + ratio):
+            layers.append(remaining)
+            break
+        layers.append(dz)
+        remaining -= dz
+        dz *= ratio
+    return layers
+
+
+def build_handle_grid(
+    layout: LayoutGeometry,
+    layers: Mapping[LayerKey, LayerSetting],
+    handle: Material,
+    top_bounds: Sequence[float],
+    grid_um: float,
+    margin_um: float,
+    trench_depth_um: float = 0.0,
+    mount_h: float = 1e5,
+    first_layer_um: float = 5.0,
+    max_cells: int = 400_000,
+) -> HandleGrid:
+    """The handle under ``top_bounds`` plus ``margin_um`` on every side.
+
+    Trench layers cut ``trench_depth_um`` into the handle (measured from its top); a
+    sublayer the trench only partly crosses gets the matching fraction of the trench material.
+    """
+
+    handle.validate()
+    for name, value in (("Handle grid", grid_um), ("Handle margin", margin_um),
+                        ("Trench depth", trench_depth_um), ("Mount h", mount_h)):
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be zero or positive")
+    if grid_um <= 0:
+        raise ValueError("Handle grid must be positive")
+    step, margin = layout.um(grid_um), layout.um(margin_um)
+    x0, y0, x1, y1 = map(float, top_bounds)
+    bounds = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+    ny, nx = thermal_grid_shape(bounds, step)
+    dz_um = np.array(handle_layer_thicknesses(handle.thickness_um, first_layer_um))
+    if ny * nx * len(dz_um) > max_cells:
+        raise ValueError(f"The handle would have {ny * nx * len(dz_um):,} cells ({nx} x {ny} x {len(dz_um)} "
+                         f"sublayers); use a coarser handle grid or a smaller margin")
+    shape = (len(dz_um), ny, nx)
+    conductivity = np.full(shape, handle.thermal_conductivity)
+    capacity = np.full(shape, handle.density * handle.heat_capacity)
+    if trench_depth_um > 0:
+        tops = np.concatenate(([0.0], np.cumsum(dz_um)[:-1]))
+        crossed = np.clip((trench_depth_um - tops) / dz_um, 0.0, 1.0)
+        for key, setting in layers.items():
+            if setting.role != "Trench" or not layout.has_layer(key):
+                continue
+            cover = rasterize_layer(layout.layer(key), bounds[:2], step, (ny, nx), supersample=4)
+            air = setting.material
+            for level, fraction in enumerate(crossed):
+                c = cover * fraction
+                conductivity[level] = (1 - c) * conductivity[level] + c * air.thermal_conductivity
+                capacity[level] = (1 - c) * capacity[level] + c * air.density * air.heat_capacity
+    x = bounds[0] + (np.arange(nx) + 0.5) * step
+    y = bounds[1] + (np.arange(ny) + 0.5) * step
+    return HandleGrid(x, y, step, layout.unit_m, dz_um * 1e-6, conductivity, capacity, float(mount_h))
+
+
+def thermal_grid_shape(bounds: Sequence[float], step: float) -> tuple[int, int]:
+    """(rows, columns) of the thermal grid on ``bounds``; it starts at (x0, y0) and rounds up."""
+
+    x0, y0, x1, y1 = map(float, bounds)
+    return max(2, int(np.ceil((y1 - y0) / step))), max(2, int(np.ceil((x1 - x0) / step)))
 
 
 def build_thermal_grid(
@@ -326,8 +438,7 @@ def build_thermal_grid(
     x0, y0, x1, y1 = map(float, bounds)
     if not (x1 > x0 and y1 > y0):
         raise ValueError("The thermal domain is empty")
-    nx = max(2, int(np.ceil((x1 - x0) / step)))
-    ny = max(2, int(np.ceil((y1 - y0) / step)))
+    ny, nx = thermal_grid_shape(bounds, step)
     if nx * ny > max_cells:
         suggested = grid_um * np.sqrt(nx * ny / max_cells)
         raise ValueError(f"The thermal grid would have {nx * ny:,} cells; use a grid of at least "
@@ -375,6 +486,70 @@ def _laplacian(conductance_x: np.ndarray, conductance_y: np.ndarray, shape: tupl
     cols = np.concatenate((b, a, a, b))
     data = np.concatenate((-g, -g, g, g))
     return sp.csr_matrix((data, (rows, cols)), shape=(ny * nx, ny * nx))
+
+
+def thermal_system(grid: ThermalGrid, substrate_h: float, handle: HandleGrid | None = None):
+    """Conductance matrix [W/K] and heat capacities [J/K] of every thermal node.
+
+    The first ``grid`` cells are the top sheet. Without a handle each loses heat straight to
+    the ambient through ``substrate_h``. With one, ``substrate_h`` is the oxide under the sheet:
+    each top cell feeds the handle cell below it, in series with half the first sublayer;
+    the handle sublayers follow (top first), and the last reaches the ambient through
+    ``handle.mount_h``.
+    """
+
+    import scipy.sparse as sp
+
+    count = grid.shape[0] * grid.shape[1]
+    area = grid.step_m ** 2
+    gx = _harmonic(grid.sheet_conductance[:, :-1], grid.sheet_conductance[:, 1:])
+    gy = _harmonic(grid.sheet_conductance[:-1, :], grid.sheet_conductance[1:, :])
+    conduction = _laplacian(gx, gy, grid.shape)
+    top_capacity = grid.areal_capacity.ravel() * area
+    if handle is None:
+        return (conduction + sp.identity(count, format="csr") * (substrate_h * area)).tocsc(), top_capacity
+
+    ny, nx = handle.shape
+    per_layer = ny * nx
+    h_area = handle.step_m ** 2
+    dz = handle.thickness_m
+    k = handle.conductivity.reshape(handle.layers, per_layer)
+    blocks = []
+    for level in range(handle.layers):
+        kt = handle.conductivity[level] * dz[level]
+        blocks.append(_laplacian(_harmonic(kt[:, :-1], kt[:, 1:]), _harmonic(kt[:-1, :], kt[1:, :]), (ny, nx)))
+    rows, cols, data = [], [], []
+
+    def link(a, b, g):
+        rows.extend((a, b, a, b))
+        cols.extend((b, a, a, b))
+        data.extend((-g, -g, g, g))
+
+    for level in range(handle.layers - 1):     # vertical: centre of one sublayer to the next
+        resistance = (dz[level] / 2) / k[level] + (dz[level + 1] / 2) / k[level + 1]
+        g = np.divide(h_area, resistance, out=np.zeros(per_layer), where=resistance > 0)
+        a = count + level * per_layer + np.arange(per_layer)
+        link(a, a + per_layer, g)
+    if handle.mount_h > 0:                     # bottom: half the last sublayer, then the mount
+        last = handle.layers - 1
+        g = h_area / ((dz[last] / 2) / np.maximum(k[last], 1e-30) + 1.0 / handle.mount_h)
+        index = count + last * per_layer + np.arange(per_layer)
+        rows.append(index), cols.append(index), data.append(g)
+    if substrate_h > 0:                        # top sheet -> first sublayer
+        r, c = np.divmod(np.arange(count), grid.shape[1])
+        iy, ix = handle.cell_index(grid.x[c], grid.y[r])
+        if iy.min() < 0 or ix.min() < 0 or iy.max() >= ny or ix.max() >= nx:
+            raise ValueError("The handle does not cover the thermal domain")
+        below = iy * nx + ix
+        resistance = 1.0 / substrate_h + (dz[0] / 2) / np.maximum(k[0][below], 1e-30)
+        link(np.arange(count), count + below, area / resistance)
+    total = count + handle.cells
+    coupling = sp.csr_matrix((np.concatenate([np.atleast_1d(np.asarray(d, float)) for d in data]),
+                              (np.concatenate([np.atleast_1d(r) for r in rows]),
+                               np.concatenate([np.atleast_1d(c) for c in cols]))), shape=(total, total))
+    stiffness = sp.block_diag([conduction] + blocks, format="csr") + coupling
+    handle_capacity = (handle.volumetric_capacity.reshape(handle.layers, per_layer) * dz[:, None] * h_area).ravel()
+    return stiffness.tocsc(), np.concatenate((top_capacity, handle_capacity))
 
 
 # ---------------------------------------------------------------------------
@@ -1011,6 +1186,7 @@ class NetworkResult:
     arm_traces: dict[str, ArmTemperatureTrace]
     temperature_voltages: dict[str, float]
     steady_matrix: np.ndarray | None     # K per W: heater j mean rise for 1 W in heater k
+    handle_frames: np.ndarray | None = None   # (frames, ny, nx) top handle sublayer, C; None without a handle
 
     @property
     def peak_temperature_c(self) -> float:
@@ -1053,6 +1229,19 @@ def heater_source_matrix(grid: ThermalGrid, solutions: Sequence[HeaterSolution])
                          shape=(ny * nx, len(solutions)))
 
 
+def _factorize(matrix):
+    """Sparse LU solve function for a symmetric thermal matrix.
+
+    Minimum-degree ordering on A + A^T keeps the fill far below SuperLU's default COLAMD on
+    these grids (about half the solve time for the top sheet, a third with the handle).
+    """
+
+    import scipy.sparse.linalg as spla
+
+    lu = spla.splu(matrix.tocsc(), permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True})
+    return lu.solve
+
+
 def simulate_network(
     grid: ThermalGrid,
     solutions: Sequence[HeaterSolution],
@@ -1067,8 +1256,16 @@ def simulate_network(
     progress: Callable[[int, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     max_steps: int = 50_000,
+    live: Callable[[float, np.ndarray], None] | None = None,
+    handle: HandleGrid | None = None,
 ) -> NetworkResult:
     """Implicit-Euler transient with every channel following its own waveform.
+
+    ``live(time_s, rise_k)``, if given, is called after every step with the flat temperature
+    rise above ambient; the array is reused by the next step, so copy what you keep.
+
+    ``handle``, if given, puts the silicon handle under the top sheet (see ``thermal_system``):
+    ``substrate_h`` is then the oxide between them, and the handle's slow heating feeds back.
 
     ``temperature`` channels are open loop: at t = 0 their voltage is chosen so that,
     in steady state with every other channel at its t = 0 voltage, the controlled
@@ -1076,7 +1273,6 @@ def simulate_network(
     """
 
     import scipy.sparse as sp
-    import scipy.sparse.linalg as spla
 
     values = (total_time_s, time_step_s, ambient_c, substrate_h_w_m2k)
     if not all(np.isfinite(values)) or total_time_s <= 0 or time_step_s <= 0:
@@ -1090,15 +1286,13 @@ def simulate_network(
         raise ValueError(f"{steps:,} time steps exceed the limit of {max_steps:,}; increase the time step")
     dt = total_time_s / steps
     ny, nx = grid.shape
-    count = ny * nx
-    area = grid.step_m ** 2
-    gx = _harmonic(grid.sheet_conductance[:, :-1], grid.sheet_conductance[:, 1:])
-    gy = _harmonic(grid.sheet_conductance[:-1, :], grid.sheet_conductance[1:, :])
-    conduction = _laplacian(gx, gy, grid.shape)
-    leak = substrate_h_w_m2k * area
-    stiffness = (conduction + sp.identity(count, format="csr") * leak).tocsc()
-    capacity = grid.areal_capacity.ravel() * area
+    count = ny * nx                                          # top-sheet cells; handle nodes follow
+    stiffness, capacity = thermal_system(grid, substrate_h_w_m2k, handle)
+    total = len(capacity)
+    grounded = substrate_h_w_m2k > 0 and (handle is None or handle.mount_h > 0)
     source = heater_source_matrix(grid, solutions)          # cells x heaters
+    if total > count:
+        source = sp.vstack([source, sp.csc_matrix((total - count, source.shape[1]))]).tocsc()
     sensor = source.T.tocsr()                                # weights sum to 1 per heater
     channels = circuit.channels
     kinds = [pad.waveform.kind for pad in channels]
@@ -1107,11 +1301,12 @@ def simulate_network(
     steady_matrix = None
     steady_solve = None
     if needs_steady:
-        if leak <= 0:
-            raise ValueError("Steady states and temperature targets need a substrate h above zero")
-        steady_solve = spla.factorized(stiffness)
+        if not grounded:
+            raise ValueError("Steady states and temperature targets need a substrate h (and, with the "
+                             "handle, a mount h) above zero")
+        steady_solve = _factorize(stiffness)
         responses = np.column_stack([steady_solve(source[:, k].toarray().ravel())
-                                     for k in range(source.shape[1])]) if source.shape[1] else np.zeros((count, 0))
+                                     for k in range(source.shape[1])]) if source.shape[1] else np.zeros((total, 0))
         steady_matrix = np.asarray(sensor @ responses)
 
     def channel_voltages(t: float, fixed: dict[int, float]) -> np.ndarray:
@@ -1142,14 +1337,16 @@ def simulate_network(
         probe_rows.append(_sampling_row(grid, probe.hot_points))
         probe_rows.append(_sampling_row(grid, probe.cold_points))
     probe_matrix = sp.csr_matrix(np.vstack(probe_rows)) if probe_rows else None
+    if probe_matrix is not None and total > count:
+        probe_matrix = sp.hstack([probe_matrix, sp.csr_matrix((probe_matrix.shape[0], total - count))]).tocsr()
     probe_values = np.zeros((len(probe_rows), steps + 1))
 
     u0 = channel_voltages(0.0, fixed)
     p0 = circuit.heater_powers(u0)
-    rise = steady_solve(source @ p0) if start_steady else np.zeros(count)
-    system = spla.factorized((stiffness + sp.diags(capacity / dt)).tocsc())
+    rise = steady_solve(source @ p0) if start_steady else np.zeros(total)
+    system = _factorize(stiffness + sp.diags(capacity / dt))
 
-    frames, frame_times = [], []
+    frames, frame_times, handle_frames = [], [], []
 
     def record(n, u, p):
         heater_t[:, n] = sensor @ rise + ambient_c
@@ -1158,10 +1355,15 @@ def simulate_network(
         if probe_matrix is not None:
             probe_values[:, n] = probe_matrix @ rise + ambient_c
         if n in wanted:
-            frames.append((rise.reshape(grid.shape) + ambient_c).astype(np.float32))
+            frames.append((rise[:count].reshape(grid.shape) + ambient_c).astype(np.float32))
             frame_times.append(n * dt)
+            if handle is not None:
+                top = rise[count:count + handle.shape[0] * handle.shape[1]]
+                handle_frames.append((top.reshape(handle.shape) + ambient_c).astype(np.float32))
 
     record(0, u0, p0)
+    if live is not None:
+        live(0.0, rise[:count])
     for n in range(1, steps + 1):
         if cancelled is not None and cancelled():
             raise SimulationCancelled()
@@ -1169,6 +1371,8 @@ def simulate_network(
         p = circuit.heater_powers(u)
         rise = system(capacity / dt * rise + source @ p)
         record(n, u, p)
+        if live is not None:
+            live(n * dt, rise[:count])
         if progress is not None and (n == steps or n % max(1, steps // 200) == 0):
             progress(n, steps)
 
@@ -1177,7 +1381,8 @@ def simulate_network(
         traces[probe.name] = ArmTemperatureTrace(probe.name, times, probe_values[2 * i], probe_values[2 * i + 1])
     return NetworkResult(times, list(circuit.heater_names), heater_t, heater_p, list(circuit.channel_names),
                          channel_v, np.asarray(frame_times), np.asarray(frames), ambient_c, traces,
-                         temperature_voltages, steady_matrix)
+                         temperature_voltages, steady_matrix,
+                         np.asarray(handle_frames) if handle is not None else None)
 
 
 def _solve_temperature_targets(circuit: CircuitNetwork, steady: np.ndarray, u: np.ndarray,

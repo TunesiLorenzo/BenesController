@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from benes.thermal.model import (
+    DEFAULT_HANDLE,
     MATERIAL_PRESETS,
     ArmProbe,
     CircuitNetwork,
@@ -17,8 +18,10 @@ from benes.thermal.model import (
     Pad,
     Resistor,
     Waveform,
+    build_handle_grid,
     build_thermal_grid,
     extract_heater,
+    handle_layer_thicknesses,
     heater_polygon_at,
     load_gds,
     network_domain,
@@ -343,6 +346,68 @@ class TransientTests(unittest.TestCase):
         self.assertEqual(len(trace.hot_temperature_c), len(result.times_s))
 
 
+class HandleTests(TransientTests):
+    """The silicon handle as graded sublayers under the top sheet."""
+
+    # TransientTests' own cases run there; only the handle cases run here.
+    test_transient_settles_to_steady_state = test_square_wave_heats_and_cools = None
+    test_temperature_target_is_reached_with_crosstalk = test_arm_probe_traces = None
+
+    def handle(self, material=DEFAULT_HANDLE, mount_h=1e5, trench_depth_um=0.0, layers=None):
+        return build_handle_grid(self.layout, layers or self.layers, material, self.bounds(), 20.0, 200.0,
+                                 trench_depth_um, mount_h)
+
+    def bounds(self):
+        x0, x1, y0, y1 = self.grid.extent
+        return x0, y0, x1, y1
+
+    def test_sublayers_double_downward(self):
+        self.assertEqual(handle_layer_thicknesses(725.0), [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 410.0])
+        self.assertAlmostEqual(sum(handle_layer_thicknesses(123.4)), 123.4)
+
+    def test_ideal_handle_matches_direct_loss(self):
+        # A near-perfect conductor held at ambient underneath is the old direct loss to the ambient.
+        ideal = dataclasses.replace(DEFAULT_HANDLE, thermal_conductivity=1e6, thickness_um=50.0)
+        circuit = self.circuit(Waveform("constant", 1.0))
+        direct = simulate_network(self.grid, self.solutions, circuit, 8e-6, 4e-6, substrate_h_w_m2k=7e5,
+                                  start_steady=True)
+        handled = simulate_network(self.grid, self.solutions, circuit, 8e-6, 4e-6, substrate_h_w_m2k=7e5,
+                                   start_steady=True, handle=self.handle(ideal, mount_h=1e12))
+        rise = direct.heater_temperature_c[:, 0] - 20
+        np.testing.assert_allclose(handled.heater_temperature_c[:, 0] - 20, rise, rtol=2e-3, atol=1e-3)
+
+    def test_handle_adds_a_slow_tail(self):
+        circuit = self.circuit(Waveform("constant", 1.0))
+        handle = self.handle()
+        direct = simulate_network(self.grid, self.solutions, circuit, 400e-6, 4e-6, substrate_h_w_m2k=7e5)
+        handled = simulate_network(self.grid, self.solutions, circuit, 400e-6, 4e-6, substrate_h_w_m2k=7e5,
+                                   handle=handle, frame_count=5)
+        t_direct, t_handle = direct.heater_temperature_c[0] - 20, handled.heater_temperature_c[0] - 20
+        early, late = np.searchsorted(direct.times_s, 100e-6), -1
+        self.assertAlmostEqual(t_direct[late], t_direct[early], delta=0.01 * t_direct[late])  # settled
+        self.assertGreater(t_handle[late], t_direct[late])        # the handle adds heat...
+        # ...and keeps adding it after the oxide alone has settled.
+        self.assertGreater(t_handle[late] - t_handle[early], 10 * abs(t_direct[late] - t_direct[early]))
+        self.assertEqual(handled.handle_frames.shape, (len(handled.frame_times_s), *handle.shape))
+        self.assertGreater(handled.handle_frames[-1].max(), 20.0)
+        self.assertIsNone(direct.handle_frames)
+
+    def test_trench_cuts_into_the_handle(self):
+        trench = (203, 0)
+        layout = dataclasses.replace(self.layout, layers=self.layout.layers + (
+            LayerGeometry(trench, (rectangle(0, -10, 100, 70),)),))   # covers the whole cell at (50, 30)
+        layers = {**self.layers, trench: LayerSetting("Trench", MATERIAL_PRESETS["Air"])}
+        handle = build_handle_grid(layout, layers, DEFAULT_HANDLE, self.bounds(), 20.0, 200.0, 30.0, 1e5)
+        iy, ix = handle.cell_index(np.array([50.0]), np.array([30.0]))
+        column = handle.conductivity[:, iy[0], ix[0]]
+        k = DEFAULT_HANDLE.thermal_conductivity
+        air = MATERIAL_PRESETS["Air"].thermal_conductivity
+        self.assertAlmostEqual(column[0], air)                   # 0-5 um: air
+        self.assertAlmostEqual(column[2], 0.25 * k + 0.75 * air)  # 15-35 um: cut to 30 um, 3/4 air
+        self.assertEqual(column[3], k)                           # 35-75 um: below the trench
+        self.assertEqual(handle.conductivity[0, 0, 0], k)
+
+
 class ProjectTests(unittest.TestCase):
     def test_project_round_trip(self):
         project = Project("chip.gds", "TOP", strip_layers(), heaters=[Heater("H1", (1, 2), (3, 4))],
@@ -356,6 +421,39 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(again.layers, project.layers)
         self.assertEqual(again.settings["domain"], [0.0, -5.0, 120.0, 70.0])
         self.assertEqual(dataclasses.asdict(again.background), dataclasses.asdict(project.background))
+        self.assertEqual(again.handle, project.handle)
+
+    def test_handle_round_trip(self):
+        project = Project("chip.gds", "TOP", strip_layers(),
+                          handle=dataclasses.replace(DEFAULT_HANDLE, thickness_um=500.0))
+        project.settings.update(handle_enabled=True, trench_depth_um=400.0)
+        again = Project.from_json(project.to_json())
+        self.assertEqual(again.handle.thickness_um, 500.0)
+        self.assertTrue(again.settings["handle_enabled"])
+        self.assertEqual(again.settings["trench_depth_um"], 400.0)
+
+
+class PadDialogTests(unittest.TestCase):
+    def test_pad_kind_is_not_overwritten_by_waveform(self):
+        import tkinter as tk
+
+        from benes.thermal.gui import PadDialog
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"no display: {exc}")
+        root.withdraw()
+        try:
+            dialog = PadDialog(root, Pad("P1", "Drive", 0.0, 0.0), None, ["H1"], taken=set())
+            # Pick "Ground" in the Kind combobox itself, as a user does.
+            kind_combo = next(w for w in dialog.body.winfo_children()
+                              if w.winfo_class() == "TCombobox" and "Ground" in w.cget("values"))
+            kind_combo.set("Ground")
+            dialog.accept()
+            self.assertEqual(dialog.pad.kind, "Ground")
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":
