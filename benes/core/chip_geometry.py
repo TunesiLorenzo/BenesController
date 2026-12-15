@@ -112,6 +112,15 @@ class Mzi:
         local = np.vstack([left, right[1:]])
         return np.column_stack([start + local[:, 0], self.axis_y + sign * local[:, 1]])
 
+    def gds_arm_path(self, arm: str, step_um: float = 0.5) -> np.ndarray:
+        """Return an arm centre line in the coordinate system of ``BenesLayout.gds``.
+
+        The analytical Benes geometry uses the orientation convenient for the network model.
+        The shipped GDS is rotated by 180 degrees: ``(-x, y)`` maps to ``(x, -y)``.
+        This also puts the unheated arm 64 um above the heater in the GDS view.
+        """
+        return -self.arm_path(arm, step_um)
+
 
 def _arc(centre, radius, start_deg, stop_deg, step_um):
     count = max(2, int(np.ceil(abs(np.radians(stop_deg - start_deg)) * radius / step_um)) + 1)

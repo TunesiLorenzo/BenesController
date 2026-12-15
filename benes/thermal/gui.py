@@ -296,6 +296,9 @@ class ThermalSimulatorApp(tk.Tk):
                                      selectmode="extended")
         self.probe_tree.bind("<<TreeviewSelect>>", lambda _event: self.draw_overlay())
         self._buttons(box, ("Select all", self.select_all_probes), ("Clear", self.clear_probes))
+        ttk.Label(box, wraplength=350,
+                  text="Select rows here, or click either silicon arm on the layout. The two arms are 64 um apart; "
+                       "the heated arm is underneath its metal heater.").pack(anchor="w", pady=(5, 0))
         self.load_benes_arm_probes()
 
         self.run_button = ttk.Button(controls, text="Run transient", style="Accent.TButton",
@@ -536,7 +539,10 @@ class ThermalSimulatorApp(tk.Tk):
     def load_benes_arm_probes(self):
         from benes.core.chip_geometry import MZIS
 
-        self.arm_probes = {m.name: ArmProbe(m.name, m.arm_path("hot"), m.arm_path("cold")) for m in MZIS}
+        # BenesLayout.gds is rotated 180 degrees from the analytical chip geometry.
+        # Use GDS-aligned paths so the overlays lie on the silicon waveguides.
+        self.arm_probes = {m.name: ArmProbe(m.name, m.gds_arm_path("hot"), m.gds_arm_path("cold"))
+                           for m in MZIS}
         self.probe_devices = {m.name: m.device for m in MZIS}
         for name in self.arm_probes:
             self.probe_tree.insert("", "end", iid=name, text=name, values=(self.probe_devices[name],))
@@ -894,6 +900,20 @@ class ThermalSimulatorApp(tk.Tk):
                 best, best_distance = node, distance
         return best
 
+    def nearest_probe(self, x_pixel, y_pixel, pixels=10):
+        """Return the MZI whose GDS-aligned arm centre line is nearest a click."""
+        if self.view.axis is None:
+            return None
+        point = np.array((x_pixel, y_pixel))
+        best, best_distance = None, pixels
+        for name, probe in self.arm_probes.items():
+            for arm in (probe.hot_points, probe.cold_points):
+                arm_pixels = self.view.axis.transData.transform(arm)
+                distance = np.hypot(*(arm_pixels - point).T).min()
+                if distance < best_distance:
+                    best, best_distance = name, distance
+        return best
+
     def _heater_mode(self):
         return self.pick_mode in ("heater", "heater_a", "heater_b")
 
@@ -935,23 +955,45 @@ class ThermalSimulatorApp(tk.Tk):
                         axis.annotate(_plain(node), position, fontsize=8, color=ACCENT, xytext=(9, -12),
                                       textcoords="offset points", zorder=9)
                     draw = draw_node
+                elif self.pick_mode is None:
+                    probe_name = self.nearest_probe(*pixel)
+                    if probe_name is not None:
+                        probe = self.arm_probes[probe_name]
+                        key = ("probe", probe_name)
+
+                        def draw_probe(axis, probe=probe, probe_name=probe_name):
+                            for arm in (probe.hot_points, probe.cold_points):
+                                axis.plot(*arm.T, color=ACCENT, linewidth=2.2, zorder=9)
+                            axis.annotate(_plain(probe_name), probe.hot_points[len(probe.hot_points) // 2],
+                                          fontsize=8, color=ACCENT, xytext=(0, 8), textcoords="offset points",
+                                          ha="center", zorder=9)
+                        draw = draw_probe
         if key != self._hover_key:
             self._hover_key = key
             self.view.draw_hover(draw)
             if self.pick_mode is None:
-                self.pick_label.configure(text="Drag to move, click to select" if key else "")
+                if key and key[0] == "probe":
+                    self.pick_label.configure(text="Click an MZI arm to select its probe")
+                else:
+                    self.pick_label.configure(text="Drag to move, click to select" if key else "")
 
     def on_click(self, point, pixel):
         if self.pick_mode is not None:
             self.handle_pick(point, *pixel)
             return
         node = self.nearest_node(*pixel)
-        if node is None:
+        if node is not None:
+            tree, item = (self.heater_tree, node.split(":")[0]) if ":" in node else (self.pad_tree, node)
+            if tree.exists(item):
+                tree.selection_set(item)
+                tree.see(item)
             return
-        tree, item = (self.heater_tree, node.split(":")[0]) if ":" in node else (self.pad_tree, node)
-        if tree.exists(item):
-            tree.selection_set(item)
-            tree.see(item)
+        probe_name = self.nearest_probe(*pixel)
+        if probe_name is not None:
+            self.probe_tree.selection_set(probe_name)
+            self.probe_tree.see(probe_name)
+            self.draw_overlay()
+            self._set_status(f"Selected MZI arm probe {probe_name}")
 
     def on_drag_start(self, point, pixel):
         if self.pick_mode is not None:
