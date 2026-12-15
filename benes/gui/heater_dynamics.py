@@ -22,7 +22,6 @@ from dataclasses import asdict
 from benes.gui.theme import ACCENT, BG
 from benes.gui.widgets import ScrollableFrame
 from benes.hardware.osa_output_switch import OUTPUTS
-from benes.measurements.arduino_hp_range import BNC_CLIP_ADC
 from benes.measurements.electrical_jump import (DEFAULT_FAST_WINDOW_MS, draw_prediction, export_prediction,
                                                 latest_fits, predict_jump, predict_scan, read_scan,
                                                 write_prediction)
@@ -38,9 +37,11 @@ from benes.measurements.thermal_coupling import (DISTANCE_LABELS, create_folder,
                                                  choose_fixed_range, confirm_fixed_range, find_quadrature,
                                                  kappa_by_distance, opposite_quadrature_endpoints,
                                                  probe_voltages, run_thermal_coupling, state_voltages)
-from benes.measurements.toggle_transient import (DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_WIDTH_HZ, draw_toggle,
+from benes.measurements.toggle_transient import (DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_WIDTH_HZ, MAX_RAMP_COMMANDS,
+                                                 draw_toggle,
                                                  export_figure, notched_result, plan_levels,
-                                                 run_toggle_transient, save_toggle_transient,
+                                                 run_toggle_transient, run_triangle_transient,
+                                                 triangle_ramp_parameters, save_toggle_transient,
                                                  scan_folder, summarize, switch_folder_name,
                                                  write_scan_summary)
 from benes.paths import app_dir
@@ -129,6 +130,7 @@ class HeaterDynamicsMixin:
         self.toggle_low_var = tk.StringVar(value="0")
         self.toggle_high_var = tk.StringVar(value="")
         self.toggle_half_ms_var = tk.StringVar(value="50")
+        self.toggle_ramp_ms_per_v_var = tk.StringVar(value="100")
         self.toggle_cycles_var = tk.StringVar(value="200")
         # One period of the ~41.7 Hz vibration line, so every edge lands at a random vibration phase.
         self.toggle_jitter_ms_var = tk.StringVar(value="24")
@@ -139,7 +141,7 @@ class HeaterDynamicsMixin:
         self.toggle_xt_tau_ms_var = tk.StringVar(value="1.0")
         self.toggle_last_result = None
         self.toggle_status_var = tk.StringVar(
-            value="Streams the raw Arduino while the selected switches toggle together, then averages every edge.")
+            value="Captures the DSO-X waveform while the selected switches toggle, then averages every edge.")
         self.toggle_stop = None
         self.toggle_test_running = False
         for variable in (self.toggle_latency_ms_var, self.toggle_self_tau_ms_var, self.toggle_xt_tau_ms_var):
@@ -211,7 +213,7 @@ class HeaterDynamicsMixin:
                 listbox.selection_set(index)
 
     def build_toggle_transient(self, page):
-        """Toggle heaters as a square wave while streaming the Arduino, and average the edges."""
+        """Drive square toggles or individual triangular ramps and average the optical response."""
         box = ttk.LabelFrame(page, text="Heater toggle transient", padding=(18, 12))
         box.pack(fill="both", expand=True, pady=(12, 0))
         controls = ttk.Frame(box)
@@ -234,22 +236,24 @@ class HeaterDynamicsMixin:
         for row, (label, variable) in enumerate((("Low [V]", self.toggle_low_var),
                                                  ("High [V] (blank = bar cal.)", self.toggle_high_var),
                                                  ("Half-period [ms]", self.toggle_half_ms_var),
+                                                 ("Ramp [ms per 1 V] (scan)", self.toggle_ramp_ms_per_v_var),
                                                  ("Cycles", self.toggle_cycles_var),
-                                                 ("Random extra delay [ms]", self.toggle_jitter_ms_var),
+                                                 ("Random extra delay [ms] (together)", self.toggle_jitter_ms_var),
                                                  ("Marker: edge latency [ms]", self.toggle_latency_ms_var),
                                                  ("Marker: self-heating τ [ms]", self.toggle_self_tau_ms_var),
-                                                 ("Marker: crosstalk τ [ms]", self.toggle_xt_tau_ms_var)), start=2):
+                                                 ("Marker: crosstalk τ [ms]", self.toggle_xt_tau_ms_var),
+                                                 ("DSO-X max mean [V]", self.hp_bnc_high_adc_var)), start=2):
             ttk.Label(controls, text=label).grid(row=row, column=0, sticky="w", pady=2)
             ttk.Entry(controls, textvariable=variable, width=10).grid(row=row, column=1, sticky="w", pady=2)
         ttk.Checkbutton(controls, text="Notch vibration [Hz]", variable=self.toggle_notch_var,
                         command=lambda: self.plot_toggle_transient(self.toggle_last_result)).grid(
-            row=10, column=0, sticky="w", pady=2)
+            row=12, column=0, sticky="w", pady=2)
         notch_entry = ttk.Entry(controls, textvariable=self.toggle_notch_hz_var, width=16)
-        notch_entry.grid(row=10, column=1, sticky="w", pady=2)
+        notch_entry.grid(row=12, column=1, sticky="w", pady=2)
         notch_entry.bind("<Return>", lambda _event: self.plot_toggle_transient(self.toggle_last_result))
         notch_entry.bind("<FocusOut>", lambda _event: self.plot_toggle_transient(self.toggle_last_result))
         buttons = ttk.Frame(controls)
-        buttons.grid(row=11, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        buttons.grid(row=13, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.toggle_start_button = ttk.Button(buttons, text="Toggle together", style="Accent.TButton",
                                               command=lambda: self.start_toggle_transient(scan=False))
         self.toggle_start_button.pack(side="left")
@@ -264,15 +268,19 @@ class HeaterDynamicsMixin:
                 button.configure(state="disabled")
             self.toggle_stop_button.configure(state="normal" if self.toggle_stop is not None else "disabled")
         ttk.Label(controls, textvariable=self.toggle_status_var, wraplength=260, foreground="#9baec6").grid(
-            row=12, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        ttk.Label(controls, text="Use a fixed HP range. t = 0 is the PC write; USB and board latency add "
-                                 "about 1 ms of delay and jitter before the real edge. Markers are expectations "
-                                 "drawn on the plot, not fits. Each level lasts the half-period plus a random 0…delay, so "
-                                 "vibration locked to the toggle averages out (≥ 24 ms covers the 41.7 Hz line). "
+            row=14, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Label(controls, text="Aggressor scan ramps Low → High → Low for each switch alone. "
+                                 "Rise and fall each take |High − Low| × Ramp ms per 1 V "
+                                 "(0 → 4 V at 100 ms/V takes 400 ms each way). "
+                                 "The detector records the full Half-period, including the hold at High or Low. "
+                                 "Toggle together remains square; random delay applies only there. "
+                                 "Uses DSO-X captures with a fixed HP range. USB and board latency add "
+                                 "delay and jitter before voltage changes. Markers are expectations "
+                                 "drawn on square-toggle plots, not fits. "
                                  "The notch only affects plots: saved traces stay raw, and scans also get an "
                                  "overlay_notch.png. Data and figures go to the dataset's aggressor_toggle folder "
                                  "(Results/Toggle_transient without a dataset).",
-                  wraplength=260, foreground="#9baec6").grid(row=13, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                  wraplength=260, foreground="#9baec6").grid(row=15, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         self.toggle_canvas = None
         try:
@@ -387,25 +395,55 @@ class HeaterDynamicsMixin:
         value = variable.get().strip() if variable is not None else ""
         return Path(value) if value and (Path(value) / "benes_dataset.json").is_file() else None
 
+    def dynamics_detector_high(self):
+        """Upper useful DSO-X voltage for selecting the HP analog-output range."""
+        try:
+            value = float(self.hp_bnc_high_adc_var.get())
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError("Enter a valid DSO-X max mean voltage in Heater dynamics") from None
+        ceiling = float(self.power_meter.ceiling)
+        if not math.isfinite(value) or not 0 < value < ceiling:
+            raise ValueError(f"DSO-X upper voltage must be between 0 and the {ceiling:g} V ceiling")
+        return value
+
     def start_toggle_transient(self, scan=False):
-        """Toggle the selected switches together, or (scan) each one alone in turn."""
+        """Toggle selected heaters while one routed input illuminates the DSO-X detector."""
         try:
             if self.measurement_busy() or self.toggle_test_running:
                 raise RuntimeError("Wait for the current measurement to finish")
             if not self.controller.connected:
                 raise RuntimeError("Connect the voltage board first")
             if not self.power_meter.connected or self.power_meter.settings["stream_format"] != "raw":
-                raise RuntimeError("Connect the Arduino with the raw optical stream first")
+                raise RuntimeError("Connect the DSO-X 2022A waveform detector first")
+            if not self.osa_output_switch.connected:
+                raise RuntimeError("Connect the JDSU output switch first")
+            if not self.newport_controller.connected:
+                raise RuntimeError("Connect the Newport laser controller first")
+            self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
+                                      self.laser_settle_var.get())
             names = [self.toggle_switch_list.get(index) for index in self.toggle_switch_list.curselection()]
             lows, highs = plan_levels(names, self.toggle_low_var.get(), self.toggle_high_var.get(),
                                       self.controller.settings["calibration"])
-            half_s = float(self.toggle_half_ms_var.get()) / 1000
             cycles = int(self.toggle_cycles_var.get())
-            jitter_s = float(self.toggle_jitter_ms_var.get() or 0) / 1000
-            if not math.isfinite(jitter_s) or not 0 <= jitter_s <= 5:
-                raise ValueError("Random extra delay must be between 0 and 5000 ms")
+            if not 1 <= cycles <= 10000:
+                raise ValueError("Cycles must be between 1 and 10000")
+            half_s = float(self.toggle_half_ms_var.get()) / 1000
+            ramp_ms_per_v = None
+            ramp_times = {}
+            if scan:
+                ramp_ms_per_v = float(self.toggle_ramp_ms_per_v_var.get())
+                for name in names:
+                    ramp_s, steps = triangle_ramp_parameters(lows[name], highs[name], ramp_ms_per_v, half_s)
+                    if 2 * cycles * steps > MAX_RAMP_COMMANDS:
+                        raise ValueError("Too many ramp commands; reduce Cycles or increase ramp speed")
+                    ramp_times[name] = ramp_s
+                jitter_s = 0.0
+            else:
+                jitter_s = float(self.toggle_jitter_ms_var.get() or 0) / 1000
+                if not math.isfinite(jitter_s) or not 0 <= jitter_s <= 5:
+                    raise ValueError("Random extra delay must be between 0 and 5000 ms")
             notch = self.toggle_notch()
-            markers = self.toggle_markers_ms()
+            markers = None if scan else self.toggle_markers_ms()
             if markers is not None:
                 latency, _self_tau, crosstalk_tau = markers
                 needed_ms = latency + 5 * crosstalk_tau
@@ -416,10 +454,15 @@ class HeaterDynamicsMixin:
                         "will be cut off and the next edge's baseline will still be moving.\n\nRun anyway?",
                         parent=self.heater_dynamics_parent()):
                     return
-            output = self.toggle_output_var.get()
-            output = None if output == "Keep current" else int(output)
-            if output is not None and not self.osa_output_switch.connected:
-                raise RuntimeError("Connect the JDSU output switch, or choose Keep current")
+            requested_output = self.toggle_output_var.get()
+            output = (self.osa_output_switch.routed_output if requested_output == "Keep current"
+                      else int(requested_output))
+            if output is None:
+                raise RuntimeError("Choose a JDSU output; there is no current routed output")
+            try:
+                source = self.network.mapping().index(output - 1)
+            except ValueError as error:
+                raise RuntimeError(f"No input reaches output {output} in the selected switch states") from error
             self.confirm_voltage_sweep(sorted(set(lows.values()) | set(highs.values())), names=names)
         except (OSError, RuntimeError, ValueError) as error:
             messagebox.showerror("Toggle transient", str(error), parent=self.heater_dynamics_parent())
@@ -427,12 +470,14 @@ class HeaterDynamicsMixin:
         groups = [[name] for name in names] if scan else [names]
         dataset_root = self.toggle_dataset_root()
         context = {
-            "output": output if output is not None else self.osa_output_switch.routed_output,
+            "input": source + 1,
+            "output": output,
             "switch_states": {name: ("cross" if crossed else "bar") for name, crossed in self.network.states.items()},
             "applied_voltages": dict(self.controller.applied_voltages),
             "markers_ms": None if markers is None else dict(zip(("latency", "self_tau", "crosstalk_tau"), markers)),
             "mode": "aggressor_scan" if scan else "toggle_together",
             "jitter_ms": jitter_s * 1000,
+            "ramp_ms_per_v": ramp_ms_per_v,
         }
         self.toggle_test_running = True
         self.toggle_stop = threading.Event()
@@ -441,8 +486,8 @@ class HeaterDynamicsMixin:
         if hasattr(self, "impulse_start_button"):
             self.impulse_start_button.configure(state="disabled")
         self.toggle_stop_button.configure(state="normal")
-        run_s = half_s * (2 * cycles + 1) + cycles * jitter_s
-        total_s = run_s * len(groups)
+        run_times = [half_s * (2 * cycles + 1) + cycles * jitter_s for _ in groups]
+        total_s = sum(run_times)
         self.toggle_status_var.set(f"{'Scanning' if scan else 'Toggling'} {', '.join(names)} for {total_s:.1f} s...")
         self.begin_activity("toggle_transient", "Heater toggle transient...", total=total_s)
         stop = self.toggle_stop
@@ -450,16 +495,24 @@ class HeaterDynamicsMixin:
         def worker():
             folder = error = None
             results, rows = [], []
+            lasers_started = False
+            previous_output = self.osa_output_switch.routed_output
             try:
-                if output is not None:
-                    self.osa_output_switch.select_output(output)
+                # Establish one unambiguous optical path before acquiring.  begin()
+                # snapshots the rack and turns every mapped laser off; light_only()
+                # then enables just the input routed to the selected JDSU output.
+                lasers_started = True
+                self.laser_bank.begin()
+                self.osa_output_switch.select_output(output)
+                self.laser_bank.light_only(source)
                 kind = "aggressor_scan" if scan else "toggle_" + "-".join(map(switch_folder_name, names))
                 folder = scan_folder(dataset_root, app_dir() / "Results", kind, context["output"])
                 for number, group in enumerate(groups):
                     if stop.is_set():
                         break
                     label = "+".join(group)
-                    done_before = number * run_s
+                    run_s = run_times[number]
+                    done_before = sum(run_times[:number])
 
                     def progress(elapsed, samples, label=label, done_before=done_before):
                         self.after(0, lambda: self.update_activity(
@@ -470,10 +523,16 @@ class HeaterDynamicsMixin:
                     row = {"aggressor": label, "low_v": lows[group[0]], "high_v": highs[group[0]],
                            "folder": target.name}
                     try:
-                        result = run_toggle_transient(
-                            self.power_meter, self.controller, {name: lows[name] for name in group},
-                            {name: highs[name] for name in group}, half_s, cycles, stop=stop, progress=progress,
-                            jitter_s=jitter_s)
+                        if scan:
+                            name = group[0]
+                            result = run_triangle_transient(
+                                self.power_meter, self.controller, lows[name], highs[name],
+                                ramp_ms_per_v, half_s, cycles, name, stop=stop, progress=progress)
+                        else:
+                            result = run_toggle_transient(
+                                self.power_meter, self.controller, {name: lows[name] for name in group},
+                                {name: highs[name] for name in group}, half_s, cycles, stop=stop, progress=progress,
+                                jitter_s=jitter_s)
                     except Exception as failure:
                         if not scan:
                             raise
@@ -482,8 +541,11 @@ class HeaterDynamicsMixin:
                         continue
                     save_toggle_transient(result, target, {**context, "aggressors": group})
                     title = (f"Aggressor {label} · output {context['output']} · "
-                             f"{lows[group[0]]:g}↔{highs[group[0]]:g} V · half-period {half_s * 1000:g} ms")
-                    if jitter_s:
+                             f"{lows[group[0]]:g}↔{highs[group[0]]:g} V · "
+                             f"half-period {half_s * 1000:g} ms")
+                    if scan:
+                        title += f" · ramp {ramp_times[group[0]] * 1000:g} ms"
+                    if not scan and jitter_s:
                         title += f" + 0…{jitter_s * 1000:g} ms random"
                     export_figure(result, target / "toggle_edges.png", markers, title)
                     if notch is not None:
@@ -496,9 +558,25 @@ class HeaterDynamicsMixin:
                     rows.append(row)
                     results.append((label, result))
                 if scan:
-                    write_scan_summary(folder, rows, markers, notch=notch)
+                    unit = results[-1][1].get("signal_unit", "ADC") if results else "ADC"
+                    write_scan_summary(folder, rows, markers, notch=notch, signal_unit=unit, waveform="triangle")
             except Exception as failure:
                 error = str(failure)
+            finally:
+                restore_errors = []
+                if lasers_started:
+                    try:
+                        self.laser_bank.finish()
+                    except Exception as failure:
+                        restore_errors.append(f"lasers: {failure}")
+                if previous_output is not None and previous_output != output:
+                    try:
+                        self.osa_output_switch.select_output(previous_output)
+                    except Exception as failure:
+                        restore_errors.append(f"JDSU output: {failure}")
+                if restore_errors:
+                    restored = "Could not restore the optical path: " + "; ".join(restore_errors)
+                    error = f"{error}; {restored}" if error else restored
             self.after(0, lambda: self.finish_toggle_transient(results, rows, folder, error, dataset_root))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -527,8 +605,9 @@ class HeaterDynamicsMixin:
             return
         label, result = results[-1]
         period_us = result["sample_period_s"] * 1e6
+        event_label = "ramps" if result.get("waveform") == "triangle" else "edges"
         detail = (f"{len(results)} run(s); last ({label}): {len(result['values']):,} samples at {period_us:.1f} µs, "
-                  f"{result['rising']['count']} rising / {result['falling']['count']} falling edges")
+                  f"{result['rising']['count']} rising / {result['falling']['count']} falling {event_label}")
         jumps = sum(row.get("jump_flags") or 0 for row in rows)
         if jumps:
             detail += f"; {jumps} jump flags (HP range changes?)"
@@ -575,7 +654,8 @@ class HeaterDynamicsMixin:
             title = f"{title or ''} · notch {applied} Hz".strip(" ·")
             if result["notch"]["skipped_hz"]:
                 title += f" (skipped {', '.join(f'{value:g}' for value in result['notch']['skipped_hz'])}: toggle harmonic)"
-        draw_toggle(self.toggle_axes, result, self.toggle_markers_ms(), colors={"rise": ACCENT}, title=title)
+        markers = None if result.get("waveform") == "triangle" else self.toggle_markers_ms()
+        draw_toggle(self.toggle_axes, result, markers, colors={"rise": ACCENT}, title=title)
         self.toggle_canvas.figure.tight_layout()
         self.toggle_canvas.draw_idle()
 
@@ -598,6 +678,7 @@ class HeaterDynamicsMixin:
                 raise RuntimeError("Stop the HP meter stream or test first: the impulse run fixes its range")
             hp_options = self.hp_meter_options()
             hp_channel = 1 if hp_options["channel"] == "A" else 2
+            detector_high = self.dynamics_detector_high()
             self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
                                       self.laser_settle_var.get())
             group = self.impulse_pair_plan()
@@ -684,7 +765,7 @@ class HeaterDynamicsMixin:
                     check_stop(stop)
                     values = self.power_meter.capture_with_events(0.25, [], stop=stop)["values"]
                     if not values:
-                        raise RuntimeError("The Arduino returned no samples while finding quadrature")
+                        raise RuntimeError("The DSO-X returned no samples while finding quadrature")
                     return sum(values) / len(values)
 
                 def drive_victim(voltage):
@@ -695,12 +776,13 @@ class HeaterDynamicsMixin:
                     f"{victim}: selecting a fixed HP range from the bright state..."))
                 drive_victim(bright_v)
                 fixed_range = choose_fixed_range(
-                    hp, hp_channel, read_level, pause=lambda seconds: wait(seconds, stop, time.sleep))
+                    hp, hp_channel, read_level, high_adc=detector_high,
+                    pause=lambda seconds: wait(seconds, stop, time.sleep))
                 self.after(0, lambda: self.impulse_status_var.set(
                     f"{victim}: HP {fixed_range:+d} dBm; measuring bright, dark and quadrature..."))
                 bias = find_quadrature(
                     drive_victim, read_level, self.heater_circuit(), background, victim, bright_v, dark_v,
-                    clip_adc=BNC_CLIP_ADC)
+                    clip_adc=detector_high)
                 confirm_fixed_range(hp, hp_channel, fixed_range)
                 self.controller.drive_voltage(aggressor, low_v)
                 drive_victim(bias.voltage)
@@ -728,7 +810,7 @@ class HeaterDynamicsMixin:
                 kind = f"impulse_{switch_folder_name(aggressor)}_to_{switch_folder_name(victim)}"
                 folder = scan_folder(dataset_root, app_dir() / "Results", kind, probe.output + 1)
                 self.after(0, lambda: self.impulse_status_var.set(
-                    f"{label}: victim at {bias.voltage:.3f} V ({bias.level_adc:.1f} ADC); pulsing..."))
+                    f"{label}: victim at {bias.voltage:.3f} V ({bias.level_adc:.4g} V detector); pulsing..."))
                 result = run_impulse_response(
                     self.power_meter, self.controller, lows, highs, pulse_s, recovery_s, repeats,
                     stop=stop, progress=progress, jitter_s=jitter_s)
@@ -831,17 +913,18 @@ class HeaterDynamicsMixin:
                 messagebox.showerror("Heater impulse", message, parent=self.heater_dynamics_parent())
             return
         summary = summarize_impulse(result)
+        unit = result.get("signal_unit", "ADC")
         period_us = result["sample_period_s"] * 1e6
         detail = (f"{result['count']} pulse(s), {len(result['values']):,} samples at {period_us:.1f} us; "
-                  f"peak {summary['peak_delta_adc']:.3g} ADC at {summary['peak_time_ms']:.3g} ms")
+                  f"peak {summary['peak_delta_adc']:.3g} {unit} at {summary['peak_time_ms']:.3g} ms")
         if bias is not None:
-            detail += f"; victim quadrature {bias.voltage:.3f} V, slope {bias.slope_adc_per_mw:+.2f} ADC/mW"
+            detail += f"; victim quadrature {bias.voltage:.3f} V, slope {bias.slope_adc_per_mw:+.4g} {unit}/mW"
         if fixed_range is not None:
             detail += f"; HP range {fixed_range:+d} dBm"
         if baseline is not None:
             baseline_summary = summarize_impulse(baseline)
             detail += (f"; {baseline['count']} baseline period(s), largest aligned noise "
-                       f"{abs(baseline_summary['peak_delta_adc']):.3g} ADC")
+                       f"{abs(baseline_summary['peak_delta_adc']):.3g} {unit}")
         elif baseline_error:
             detail += f"; baseline unavailable: {baseline_error}"
         if result["jump_indices"]:
@@ -1174,13 +1257,13 @@ class HeaterDynamicsMixin:
             "can steer: aggressors fewer leaks away than the minimum are left out. The victim is biased at its "
             "mid level between the calibrated bright and dark voltages, and the slope there is measured per mW "
             "of its own heater power. Each aggressor then toggles between its calibrated cross and bar voltages "
-            "with the Arduino streaming. Steps are converted to victim heater power: the fast step is the "
+            "while the DSO-X records the HP analog output. Steps are converted to victim heater power: the fast step is the "
             "shared-ground drop (compared with the circuit), the settled step adds the heat, and "
             "κ = (settled − circuit ground drop) / aggressor ΔP. When 5τ exceeds the half-period, κ uses the "
             "fitted asymptote (* in the table, hatched in the plot). Opposite-quadrature validation repeats "
             "each toggle on the adjacent half-fringe: raw ADC must reverse while equivalent power keeps its "
-            "sign. Needs the voltage board, the Arduino raw "
-            "stream with the HP BNC, the HP 8152A over GPIB (autorange is turned off: each probe gets one "
+            "sign. Needs the voltage board, the DSO-X waveform detector on the HP BNC, "
+            "the HP 8152A over GPIB (autorange is turned off: each probe gets one "
             "fixed range, checked around every toggle), the JDSU and the Newport lasers. Results go to "
             "aggressor_toggle/<time>_thermal_coupling. Complete κ batch selects every MZI as victim and "
             "aggressor, limits the plan to same/adjacent stages, and starts the full evaluation.")).grid(
@@ -1249,8 +1332,8 @@ class HeaterDynamicsMixin:
             half_s = float(self.coupling_half_ms_var.get()) / 1000
         except ValueError:
             raise ValueError("Half-period must be a number of ms") from None
-        if not 0.05 <= half_s <= 5:
-            raise ValueError("Half-period must be between 50 and 5000 ms")
+        if not 0.05 <= half_s <= 10:
+            raise ValueError("Half-period must be between 50 and 10000 ms")
         return half_s
 
     def coupling_cycles(self):
@@ -1290,7 +1373,7 @@ class HeaterDynamicsMixin:
             if not self.controller.connected:
                 raise RuntimeError("Connect the voltage board first")
             if not self.power_meter.connected or self.power_meter.settings["stream_format"] != "raw":
-                raise RuntimeError("Connect the Arduino with the raw optical stream first")
+                raise RuntimeError("Connect the DSO-X 2022A waveform detector first")
             if not self.osa_output_switch.connected:
                 raise RuntimeError("Connect the JDSU output switch: each probe reads its own output")
             if not self.newport_controller.connected:
@@ -1299,6 +1382,7 @@ class HeaterDynamicsMixin:
                 raise RuntimeError("Stop the HP meter stream or test first: the κ run fixes the HP range over GPIB")
             hp_options = self.hp_meter_options()
             hp_channel = 1 if hp_options["channel"] == "A" else 2
+            detector_high = self.dynamics_detector_high()
             self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
                                       self.laser_settle_var.get())
             plan = self.coupling_plan()
@@ -1383,6 +1467,7 @@ class HeaterDynamicsMixin:
                     half_period_s=half_s, cycles=cycles, settle_s=settle_s, fast_window_ms=window,
                     edge_ms=edge_ms, verify_opposite_quadrature=verify_opposite,
                     calibration_root=self.jump_fits_root(), hp=hp, hp_channel=hp_channel, stop=stop,
+                    detector_high=detector_high,
                     on_status=on_status, on_pair=on_pair, on_progress=on_progress)
             except CalibrationStopped:
                 error = "Stopped"
@@ -1408,7 +1493,7 @@ class HeaterDynamicsMixin:
         if not self.controller.connected:
             raise RuntimeError("Connect the voltage board first")
         if not self.power_meter.connected or self.power_meter.settings["stream_format"] != "raw":
-            raise RuntimeError("Connect the Arduino with the raw optical stream first")
+            raise RuntimeError("Connect the DSO-X 2022A waveform detector first")
         if not self.osa_output_switch.connected:
             raise RuntimeError("Connect the JDSU output switch: each probe reads its own output")
         if not self.newport_controller.connected:
@@ -1422,6 +1507,7 @@ class HeaterDynamicsMixin:
             self.coupling_preconditions()
             hp_options = self.hp_meter_options()
             hp_channel = 1 if hp_options["channel"] == "A" else 2
+            detector_high = self.dynamics_detector_high()
             self.laser_bank.configure({port: variable.get() for port, variable in self.laser_slot_vars.items()},
                                       self.laser_settle_var.get())
             plan, skipped = plan_light_check(self.network, LIGHT_CHECK_PAIRS, known=self.calibrated_switches())
@@ -1470,6 +1556,7 @@ class HeaterDynamicsMixin:
                     self.controller, self.network, plan, self.power_meter, self.laser_bank,
                     lambda output: select_output(self.osa_output_switch, output), folder,
                     half_period_s=half_s, cycles=cycles, settle_s=settle_s, hp=hp, hp_channel=hp_channel,
+                    detector_high=detector_high,
                     stop=stop, on_status=on_status)
             except CalibrationStopped:
                 error = "Stopped"

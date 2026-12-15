@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from benes.measurements.arduino_hp_range import DEFAULT_HIGH_ADC
 from benes.measurements.measurement_control import check_stop, wait
 from benes.measurements.mzi_probing import DEFAULT_MIN_LEAK_ORDER, _isolation, leak_order, probe_candidates
 from benes.measurements.thermal_coupling import (HPRangeChanged, choose_fixed_range, confirm_fixed_range,
@@ -147,7 +148,7 @@ def write_results(folder: Path, steps, failures, settings=None) -> None:
 
 def run_light_check(controller, network, plan, meter, lasers, select_output, folder: Path, *,
                     half_period_s=1.0, cycles=20, jitter_s=0.024, settle_s=DEFAULT_SETTLE_S,
-                    level_s=DEFAULT_LEVEL_S, hp=None, hp_channel=1, stop=None,
+                    level_s=DEFAULT_LEVEL_S, hp=None, hp_channel=1, detector_high=DEFAULT_HIGH_ADC, stop=None,
                     on_status=None, sleep=time.sleep):
     """Measure every ``RouteProbe`` of ``plan`` with the victim at bright, then at dark. Returns (steps, failures).
 
@@ -161,7 +162,8 @@ def run_light_check(controller, network, plan, meter, lasers, select_output, fol
     steps, failures = [], {}
     settings = {"half_period_s": half_period_s, "cycles": cycles, "jitter_s": jitter_s, "settle_s": settle_s,
                 "level_s": level_s, "hp_fixed_range": hp is not None,
-                "hp_channel": hp_channel if hp is not None else None}
+                "hp_channel": hp_channel if hp is not None else None,
+                "detector_high": detector_high if hp is not None else None}
 
     def status(text):
         if on_status is not None:
@@ -171,7 +173,7 @@ def run_light_check(controller, network, plan, meter, lasers, select_output, fol
         check_stop(stop)
         values = meter.capture_with_events(level_s, [], stop=stop)["values"]
         if not values:
-            raise RuntimeError("The Arduino returned no samples")
+            raise RuntimeError("The waveform detector returned no samples")
         return sum(values) / len(values)
 
     lasers.begin()
@@ -204,7 +206,7 @@ def run_light_check(controller, network, plan, meter, lasers, select_output, fol
             try:
                 park(bright_v)
                 if hp is not None:
-                    fixed_range = choose_fixed_range(hp, hp_channel, read_level,
+                    fixed_range = choose_fixed_range(hp, hp_channel, read_level, high_adc=detector_high,
                                                      pause=lambda s: wait(s, stop, sleep))
                 bright_adc = read_level()
                 park(dark_v)

@@ -18,7 +18,7 @@ from benes.hardware.visa_resources import close_default_resource_managers
 from benes.hardware.voltage_controller import BenesVoltageController
 from benes.measurements.wdm_comb import WDMPlan, line_powers
 from benes.gui.bench import BenchMixin
-from benes.gui.calibration import (DETECT_OSA, DETECT_POWER_METER, METER_ARDUINO_HP, METER_HP,
+from benes.gui.calibration import (DETECT_OSA, DETECT_POWER_METER, METER_HP,
                                    METER_VIA_JDSU, CalibrationMixin)
 from benes.gui.dataset import DatasetMixin
 from benes.gui.hardware import HardwareMixin
@@ -133,6 +133,11 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
         self._syncing_osa_output = False
         selected_osa_output = self.osa_output_switch.settings["selected_output"]
         self.osa_switch_output_var = tk.StringVar(value="1" if selected_osa_output is None else str(selected_osa_output))
+        selected_jdsu_channel = (None if selected_osa_output is None else
+                                 channel_map.get(str(selected_osa_output)))
+        self.osa_switch_manual_channel_var = tk.StringVar(
+            value=str(1 if selected_jdsu_channel is None else selected_jdsu_channel))
+        self._jdsu_manual_busy = False
         self.osa_switch_status_var = tk.StringVar(value="OSA output switch not connected")
         self.scope_resource_var = tk.StringVar(value=self.power_meter.settings["resource"])
         self.scope_channel_var = tk.StringVar(value=str(self.power_meter.settings["channel"]))
@@ -287,15 +292,8 @@ class BenesApp(BenchMixin, RoutingMixin, HardwareMixin, HeaterDynamicsMixin, Spe
             if hasattr(self, "osa_samples_strip") and not self.osa_samples_strip.winfo_manager():
                 self.osa_samples_strip.pack(fill="x")
         else:
-            meter = self.detection_meter_var.get()
-            needs_arduino = meter == METER_ARDUINO_HP
-            ready = self.hp_meter_session is not None and (self.power_meter.connected if needs_arduino else True)
-            reading_ready = (self.hp_meter_session is not None if not needs_arduino else
-                             self.power_meter.connected and self.hp_meter_session is not None and
-                             self.bnc_reference is not None)
+            ready = self.hp_meter_session is not None
             detail = ("Power meter connected" if ready else "Power meter not connected")
-            if ready and not reading_ready:
-                detail += " · set BNC dBm reference for the top reading"
             color = POWER_METER_COLOR if ready else "#ff6b6b"
             if not self.global_power_label.winfo_manager():
                 self.global_power_label.pack(side="right")

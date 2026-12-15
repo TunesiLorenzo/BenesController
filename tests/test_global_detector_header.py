@@ -60,10 +60,10 @@ class GlobalDetectorHeaderTests(unittest.TestCase):
         self.assertEqual(app.global_detector_status_var.get(), "Power meter connected")
         self.assertTrue(app.global_power_label.managed)
 
-    def test_arduino_mode_requests_its_bnc_reference(self):
+    def test_removed_legacy_meter_selection_does_not_require_a_bnc_reference(self):
         app = self.make_app(DETECT_POWER_METER, METER_ARDUINO_HP, hp=True, arduino=True)
         BenesApp.refresh_global_detector_status(app)
-        self.assertIn("set BNC dBm reference", app.global_detector_status_var.get())
+        self.assertEqual(app.global_detector_status_var.get(), "Power meter connected")
 
     def test_direct_hp_reading_formats_the_shared_yellow_value(self):
         app = SimpleNamespace(_route_arduino_busy=True, route_arduino_available=lambda: True,

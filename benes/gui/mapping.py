@@ -12,9 +12,8 @@ from benes.core.heater_setup import (BREAK_CURRENT_DENSITY, SAFE_CURRENT_DENSITY
 from benes.hardware.voltage_controller import OFFCHIP_KEYS
 from benes.gui.theme import BG, TEXT, ZERO_VOLT_COLOR
 from benes.gui.widgets import ScrollableFrame, fit_to_screen
-from benes.hardware.power_meter import RANGE_TRACKING_OFF
 from benes.measurements.calibration_scan import scan_switch, scan_voltages
-from benes.measurements.mzi_characterization import mw_to_dbm
+from benes.measurements.mzi_characterization import dbm_to_mw, mw_to_dbm
 from benes.paths import app_dir
 
 
@@ -356,12 +355,13 @@ class MappingMixin:
             if str(self.controller.settings["mapping"][name]) != pin_var.get():
                 messagebox.showerror("Save mapping first", "Save this pin mapping before scanning its power response.", parent=window)
                 return
-            if not self.controller.connected or not self.power_meter.connected:
-                messagebox.showerror("Hardware not connected", "Connect the physical voltage board and DSO-X before scanning.", parent=window)
+            if not self.controller.connected or self.hp_meter_session is None:
+                messagebox.showerror("Hardware not connected",
+                                     "Connect the physical voltage board and HP 8152A before scanning.",
+                                     parent=window)
                 return
-            if self.bnc_reference is None or self.hp_meter_session is None or self.hp_meter_busy:
-                messagebox.showerror("dBm reference unavailable",
-                                     "Connect the HP meter and set the BNC dBm reference in Routing first.",
+            if self.hp_meter_busy:
+                messagebox.showerror("HP meter unavailable", "Wait for the current HP measurement to finish.",
                                      parent=window)
                 return
             try:
@@ -392,29 +392,32 @@ class MappingMixin:
                     "mapping_scan", i, detail=f"{name}: voltage {i}/{t} ({v:.2f} V)"))
 
             def worker():
+                hp = self.hp_meter_session
+                options = dict(self.hp_meter_session_options)
                 try:
-                    hp = self.hp_meter_session
-                    reference = self.bnc_reference
+                    self.configure_hp_meter(hp, {**options, "range": "Auto"})
 
                     def read_mw():
-                        for _ in range(3):
-                            before = hp.read_range_dbm(reference.channel)
-                            reading = self.power_meter.read_current_power(
-                                ceiling_override=self.power_meter.full_scale + 1,
-                                range_tracking_mode=RANGE_TRACKING_OFF, ignore_jumps=True)
-                            if before == hp.read_range_dbm(reference.channel):
-                                if reading.raw_mean >= self.power_meter.ceiling:
-                                    raise ValueError("DSO-X BNC reading is above its configured ceiling")
-                                return SimpleNamespace(value=reference.mw(reading.raw_mean, before))
-                        raise RuntimeError("HP range changed during every DSO-X acquisition")
+                        return SimpleNamespace(value=dbm_to_mw(hp.read_dbm_or_none()))
 
                     optical_meter = SimpleNamespace(connected=True, read_current_power=read_mw)
                     points = scan_switch(self.controller, optical_meter, name, voltages,
                                          settle_ms / 1000, on_point)
                 except Exception as error:
-                    self.after(0, lambda message=str(error): finish_error(message))
+                    message = str(error)
+                    try:
+                        self.configure_hp_meter(hp, options)
+                    except Exception as restore_error:
+                        message += f"; could not restore HP settings: {restore_error}"
+                    self.after(0, lambda message=message: finish_error(message))
                 else:
-                    self.after(0, lambda: finish_scan(points))
+                    try:
+                        self.configure_hp_meter(hp, options)
+                    except Exception as restore_error:
+                        self.after(0, lambda message=f"Could not restore HP settings: {restore_error}":
+                                   finish_error(message))
+                    else:
+                        self.after(0, lambda: finish_scan(points))
 
             threading.Thread(target=worker, daemon=True).start()
 

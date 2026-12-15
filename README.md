@@ -460,8 +460,7 @@ commanded voltage, not measured.
 
 **Hardware → Voltage scan** can scan several switches in sequence along the
 input and output selected in Routing. It reads them with the detection chosen in
-the MZI calibration tab: the OSA, or the **HP 8152A**,
-**Arduino** or **Arduino + HP BNC** power meter with only the selected input's
+the MZI calibration tab: the OSA or the **HP 8152A** over GPIB, with only the selected input's
 laser lit and the JDSU routed to the selected output. Select switches with Ctrl
 or Shift, enter the lower and upper voltage limits, step, and settling time,
 then start the scan. The HP power meter
@@ -507,7 +506,7 @@ predates them. **Export CSV with comment** re-exports the loaded dataset.
 
 ### MZI calibration
 
-The OSA, HP 8152A and Arduino + HP BNC methods use a *probe*: one lit input, one read output, and
+The OSA and HP 8152A methods use a *probe*: one lit input, one read output, and
 fixed states for the other MZIs, chosen so that the probed input's light
 reaches that output in only one of the MZI's states (bright) and leaves
 elsewhere in the other (dark). All other MZIs remain at 0 V (the default cross
@@ -522,8 +521,8 @@ Choose the detection method in the shared header above the tabs. The MZI calibra
   reference. Every output is reachable through the JDSU.
 - **Power meter · one laser at a time**: the Newport 9016 lights one input at a
   time, so the meter reading comes only from the probed input. This is much
-  faster than the OSA. Choose **HP 8152A** (GPIB optical readings),
-  or **Arduino + HP BNC** (Arduino readings with GPIB range control). HP and Arduino settings are in Hardware. The **HP 8152A meter** hardware page has **Connect**
+  faster than the OSA. The HP 8152A optical power is read directly over GPIB;
+  no analog BNC reference is required. The **HP 8152A meter** hardware page has **Connect**
   and **Disconnect** controls; a connected meter is shared with HP streams,
   tests, voltage scans, and MZI calibration. Choose where the meter is connected:
   **JDSU common (any output)**, or a fixed **Output n**. Each input has its own
@@ -537,47 +536,8 @@ Choose the detection method in the shared header above the tabs. The MZI calibra
   states they had before it started. The slot map and the settle time are
   stored in `benes_laser_bank_config.json`.
 
-For **Arduino + HP BNC**, connect the raw Arduino optical stream and the HP
-8152A GPIB interface. Explicitly click **Set BNC dBm reference** in Routing
-after the optical path is ready. With the Newport controller connected, only the chosen input is lit
-(input 1 by default); with the JDSU connected, it is routed to the chosen output
-(output 5 by default). Both choices sit beside the button and are kept in
-`benes_bnc_reference_config.json`. The routine waits until the HP reads a steady
-level above −55 dBm (up to 30 s), fixes the HP range so the BNC is between 7
-and 75 counts, then pairs two Arduino samples with one HP GPIB power reading.
-Afterwards the lasers and the HP settings return to how they were; the JDSU
-stays on the reference output. The chip route is not changed, so the present
-switch states must carry light from that input to that output. The reference
-lasts until either device disconnects. The HP is set to a fixed range, beginning
-with the range chosen on the HP 8152A page (or the currently reported range if
-set to Auto). Each MZI gets one forward Arduino voltage sweep. At any point
-below the low ADC limit (default 7) or at/above the high limit (default 75),
-the heater is held while GPIB changes the HP fixed range by 10 dB. After a
-0.3 s settle, Arduino A0 measures the same voltage again. The scan advances
-only when that point is inside the ADC window or the optical head cannot accept
-another range. The HP BNC output clips near 86 counts, so the high limit must
-stay below 86; otherwise a saturated plateau never triggers a range change. A
-point still above the window is clipped and excluded from the fit. A point
-still below it when the head refuses a lower fixed range is read directly from
-the HP over GPIB with autoranging, after which the BNC range is restored. The
-saved CSV records `measurement_source` and `gpib_dbm` for these points. If the
-GPIB reading is unavailable, the point remains flagged `low` (and is dropped
-below 1 ADC count). At least two usable Arduino or GPIB points are required.
-Arduino readings use the BNC reference for mW conversion; all powers are
-plotted in dBm.
-`mzi_hp_bnc_points.csv` records the first and final ADC readings, their HP
-ranges, and the number of range steps at each voltage; the calibration JSON
-also notes any range the HP refused.
-Individual ADC samples are integers, but their average over the configured
-sample duration can be decimal. The previous HP settings are restored at the end.
-Zero ADC readings appear below the plotted dBm floor. Saved CSV files retain
-linear mW, dBm, raw ADC, and range information.
-
-The HP 8152A **XDCR OUT** BNC is linear within one range; adjacent 10 dB
-ranges differ by a factor of ten in analog scale. **Arduino + HP BNC** uses
-the known GPIB range for this conversion and ignores the Arduino jump flag,
-which a real square-wave optical signal can also set. Use **Arduino + HP BNC**
-for adaptive fixed-range Arduino sampling within a single voltage sweep.
+Direct HP measurements temporarily use autoranging so both bright and dark
+points remain measurable, then restore the connected meter's previous settings.
 
 The **Calibrate** box and the **Probe** column of the MZIs table update whenever
 these settings change. They show which MZIs are visible and how each one is
@@ -595,6 +555,14 @@ input/output choice it would receive in a single-MZI calibration. Probes are
 grouped by laser input, with output-side MZIs first; the JDSU moves to the
 output each MZI needs and confirms that channel before every sweep, even when
 the previous probe used the same output.
+
+The **Electrical pad contact** box provides a faster, non-calibrating check. It
+drives each MZI through `0 → half → full → 0 V` on its own optical probe and
+reports the measured dB change in the **Pad contacts** tab. Saved bar voltages
+can be used as each pad's full level, with a configurable fallback and pass
+threshold. Results are written to `pad_contact.json`/`.csv`; every MZI returns
+to 0 V. This is an optical contact inference because the voltage board has no
+current readback.
 With the OSA method, **Then check all-cross and all-bar** finishes with both
 calibrated state checks.
 
@@ -657,12 +625,14 @@ two ways a heater moves the light of another MZI. Its current lifts the ground i
 shares with the other heaters of its stage at once (electrical). Its heat
 arrives over tens to hundreds of milliseconds (thermal).
 
-- **Heater toggle transient** toggles heaters as a square wave with the Arduino
-  streaming and averages every edge. The switch list leaves out the MZIs on the
-  light path to the measured output.
+- **Heater toggle transient** toggles heaters as a square wave while the DSO-X
+  records one oscilloscope trace, then averages every edge. The routine routes
+  the JDSU output, turns off all unused Newport lasers, and lights only the input
+  selected by the current switch states. The switch list leaves out the MZIs on
+  that measured light path.
 - **Heater impulse response** uses the same output, aggressor selection and
   voltage levels, but applies short high-level pulses separated by a configurable
-  recovery interval. It aligns the raw Arduino A0 stream at every pulse-on write,
+  recovery interval. It aligns the DSO-X detector waveform at every pulse-on write,
   subtracts each pulse's pre-edge baseline, averages the response, and shows the
   early electrical feature beside the full thermal tail. Use a recovery of about
   five thermal time constants and bias the victim near optical quadrature so its
@@ -716,12 +686,12 @@ every configuration is then set through the circuit. See
 - With the Newport controller connected, clicking an input also toggles the laser of the slot feeding it and selects or clears the input to match; a red **LASER ON** ring marks lit inputs. A laser whose TEC is off is not turned on. With the JDSU connected, clicking an output also routes the JDSU to it.
 - Thin dashed lines in the input's colour show where possible crosstalk leaves the unused port of each switch and travels through downstream switches. These paths are illustrative; their optical power is not measured by the diagram.
 - Click an **output**, or choose an output above the diagram, to enumerate every physical path between the selected ports.
-- With the Arduino and HP meters connected, set a BNC dBm reference at a steady optical level. The global header then refreshes optical power in dBm alongside the A0 ADC mean and current HP range. Direct HP mode also shows A0 whenever the Arduino is connected. The header's **-10 dB** and **+10 dB** buttons move to an adjacent fixed HP range; **Auto** enables autoranging, and clearing it holds the range that is active at that moment. These controls pause and are rejected while a measurement owns either instrument. A BNC reading is retried if the HP range changes during its sample window. The actual refresh rate depends on the HP GPIB and Arduino sampling times.
+- With the HP meter connected, the global header refreshes optical power directly over GPIB. The header's **-10 dB** and **+10 dB** buttons move to an adjacent fixed HP range; **Auto** enables autoranging, and clearing it holds the range active at that moment. These controls pause and are rejected while a measurement owns the meter. The actual refresh rate depends on the HP GPIB transfer time.
 - The route list gives the required switch states: **=** means straight; **X** means cross. Switches absent from a route may have either state.
 - Select a path to highlight it in green. The overlay checkbox shows all alternatives with dashed lines. Click **Apply path (drive bar/cross)** to send that path's required MZIs to their calibrated bar or cross voltages.
 - Use **Keep complete output permutation** to choose how an alternative path is applied: off drives its MZIs and sets every other MZI to 0 V; on finds the compatible full configuration with the fewest state changes while preserving every current input→output connection. The latter reports an error when no such configuration exists.
 - After routing a complete permutation, **Equivalent full-network routings** lists every switch configuration that realizes it. Select one to preview all six color-coded routes without changing the hardware.
-- Use the **X**, **=**, and **0** controls beside any switch to set cross, bar, or 0 V directly. Clicking a switch still cycles it: cross (`X`) → straight (`=`) → 0 V (`0V`) → cross. Cross and bar send the calibrated voltages; 0 V sends 0 V and is drawn with an amber outline and dashed lines. It routes as cross, the chip's assumed unbiased state. Applying a path marks unused MZIs at 0 V. A path's uncalibrated cross also uses 0 V; an uncalibrated bar requires calibration. Reset and randomize controls update the complete circuit.
+- Use the **X**, **=**, and **0** controls beside any switch to set cross, bar, or 0 V directly. Clicking a switch still cycles it: cross (`X`) → straight (`=`) → 0 V (`0V`) → cross. Cross and bar send the calibrated voltages; 0 V sends 0 V and is drawn with an amber outline and dashed lines. It routes as cross, the chip's assumed unbiased state. Applying a path marks unused MZIs at 0 V. A path's uncalibrated cross also uses 0 V; an uncalibrated bar requires calibration. **All 0 V**, **All cross**, and **All bar** drive every heater in one validated board write; randomize updates the complete circuit.
 - Enter six desired output numbers (one for each input, using every output once) and click **Route permutation** to configure simultaneous connections. **Shuffle** generates and routes a random permutation.
 
 The diagram is a generalized six-port Beneš network with five stages and twelve 2×2 switches. Each of the two three-port subnetworks uses three switches on local row pairs (2,3), (1,2), (2,3). The straight bypass is at the top in the first and last subnetwork stages, and at the bottom in the middle stage. Wires between these three stages are straight. The outer stages split into and recombine the two subnetworks. A conventional binary Beneš network has a power-of-two port count; this generalized layout supports all 720 six-port permutations without adding unused external ports.

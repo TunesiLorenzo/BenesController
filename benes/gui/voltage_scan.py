@@ -70,7 +70,7 @@ class VoltageScanMixin:
         self.crosstalk_detection_var = tk.StringVar()
         ttk.Label(scan_controls, textvariable=self.crosstalk_detection_var, foreground="#9baec6",
                   wraplength=250).grid(row=2, column=0, columnspan=2, sticky="w", pady=3)
-        ttk.Label(scan_controls, text="Uses the input and output selected in Routing. Power meter (HP, Arduino or Arduino + HP BNC): only that input's laser is lit and the JDSU follows the output. OSA: peak and mean in the input's wavelength window. Each point is taken after settling; switches return to 0 V.", wraplength=250, foreground="#9baec6").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 8))
+        ttk.Label(scan_controls, text="Uses the input and output selected in Routing. Power meter (HP over GPIB): only that input's laser is lit and the JDSU follows the output. OSA: peak and mean in the input's wavelength window. Each point is taken after settling; switches return to 0 V.", wraplength=250, foreground="#9baec6").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 8))
         self.crosstalk_button = ttk.Button(scan_controls, text="Scan selected switches", command=self.start_crosstalk_scan)
         self.crosstalk_button.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 6))
         self.crosstalk_export_button = ttk.Button(scan_controls, text="Export CSV with comment", command=self.export_crosstalk_csv, state="disabled")

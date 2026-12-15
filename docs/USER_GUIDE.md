@@ -153,6 +153,24 @@ Arduino mode.
 5. Press **Sweep selected MZI**, check its plot, then **Save the voltages found**. Or press **Calibrate all visible MZIs** to run every round, grouped by input and output so lasers and the JDSU move as little as possible.
 6. With the OSA method, tick **Then check all-cross and all-bar** to verify the result.
 
+### Quick electrical pad-contact test
+
+**Test all electrical pads** checks probe-card contact without changing the saved
+cross/bar calibration. It uses the detector and optical-probe plan selected above.
+For each MZI it measures `0 V → half test voltage → full test voltage → 0 V`,
+then marks the pad **PASS** when the powered readings change by at least the
+configured dB threshold. By default the full level is that MZI's saved bar
+voltage; the fallback voltage is used where no bar voltage is saved. All heaters
+finish at 0 V and the results are saved as `pad_contact.json` and
+`pad_contact.csv` in a `*_pad_contact` calibration folder.
+
+Use the HP 8152A on the JDSU common for the quickest all-pad test. A **SUSPECT**
+result means the optical response was flat or unreadable; it can indicate a pad
+contact or pin-mapping fault, but also a bad optical path or a fallback voltage
+that did not move far enough along the fringe. The voltage board has no current
+readback, so the suite cannot distinguish those electrically without an external
+current/resistance measurement.
+
 ### Other power-meter methods
 
 With **Arduino + HP BNC**, each voltage is measured by Arduino A0. If the ADC
@@ -235,14 +253,14 @@ The **Heater dynamics** tab measures both and predicts the electrical part. **Op
 
 ### Heater toggle transient
 
-This is the toggle test that used to sit under the Arduino meter in Hardware. It streams the raw Arduino while the selected switches toggle as a square wave, and averages every edge:
+This test captures the detector waveform while driving the selected switches and averages the optical response:
 
-- **Toggle together** drives all selected switches at once.
-- **Aggressor scan (each alone)** runs one switch at a time and writes a `summary.csv`/`summary.png` comparing them.
+- **Toggle together** drives all selected switches at once with a square wave. **Random extra delay** applies to this mode.
+- **Aggressor scan (each alone)** drives one switch at a time with a Low → High ramp followed by a High → Low ramp and writes a `summary.csv`/`summary.png` comparing them. **Half-period** is the full measurement time for each direction. **Ramp [ms per 1 V]** sets the speed of each slope; after reaching High or Low, acquisition continues at that voltage until the half-period ends. For example, Low = 0 V, High = 4 V, 100 ms/V and a 1000 ms half-period give a 400 ms rise followed by 600 ms at 4 V; 10 ms/V gives a 40 ms rise followed by 960 ms at 4 V. The falling half-period works the same way. The ramp duration must fit within the half-period. Blank High uses each switch's calibrated bar voltage. The ramp is sent in discrete voltage steps; `voltage_ramp.csv` records the planned and actual PC command times for each step.
 
 The light path to the toggle output is worked out from the Routing states: the input the configuration sends to that output, and the MZIs it passes through. **Keep current** means the output the JDSU is routed to. The path is shown under the switch list. **Only off the light path** (on by default) hides those MZIs from the list, because toggling them switches the detected light instead of measuring crosstalk. Untick it to toggle a path MZI on purpose, for example to see its own heating. The list follows every routing change and keeps the selection of switches that are still listed.
 
-Use a half-period of at least 5× the slowest time constant you expect; 300 ms cuts off the thermal tail. Results go to the dataset's `aggressor_toggle` folder (`Results/Toggle_transient` without a dataset).
+For **Toggle together**, use a half-period of at least 5× the slowest time constant you expect; 300 ms cuts off the thermal tail. Results go to the dataset's `aggressor_toggle` folder (`Results/Toggle_transient` without a dataset).
 
 ### Predicted electrical jump
 

@@ -6,6 +6,7 @@ from unittest.mock import patch
 from benes.gui.app import BenesApp
 from benes.gui.calibration import CalibrationMixin
 from benes.gui.hardware import HardwareMixin
+from benes.gui.heater_dynamics import HeaterDynamicsMixin
 from benes.gui.dataset import estimated_time_left
 from benes.core.network import BenesNetwork
 from benes.hardware.power_meter import PowerReading
@@ -14,6 +15,14 @@ from benes.measurements.mzi_characterization import SweepPoint
 
 
 class ActivityProgressTests(unittest.TestCase):
+    def test_heater_dynamics_accepts_ten_second_half_period(self):
+        value = SimpleNamespace(text="10000")
+        app = SimpleNamespace(coupling_half_ms_var=SimpleNamespace(get=lambda: value.text))
+        self.assertEqual(HeaterDynamicsMixin.coupling_half_seconds(app), 10.0)
+        value.text = "10001"
+        with self.assertRaisesRegex(ValueError, "10000 ms"):
+            HeaterDynamicsMixin.coupling_half_seconds(app)
+
     def test_route_arduino_readout_ignores_stale_result_after_measurement_starts(self):
         shown = []
         available = [True]
@@ -295,6 +304,65 @@ class PathProgressTests(unittest.TestCase):
                          (True, False, "3.00"))
         self.assertEqual(sent, [("S1.1", False), ("S1.1", 0.0), ("S1.1", True)])
 
+    def test_all_switch_controls_use_one_board_write_and_update_every_state(self):
+        network = BenesNetwork()
+        names = tuple(network.switches)
+        sent, shown, statuses = [], {}, []
+        calibration = {
+            name: {"cross": None if index == 0 else 1.0 + index / 10,
+                   "straight": 2.0 + index / 10}
+            for index, name in enumerate(names)
+        }
+        controller = SimpleNamespace(
+            settings={"calibration": calibration},
+            drive_unpaced=lambda voltages: sent.append(dict(voltages)),
+        )
+        app = SimpleNamespace(
+            network=network, controller=controller, zero_volt_switches=set(),
+            voltage_vars={name: SimpleNamespace(set=lambda value, name=name: shown.update({name: value}))
+                          for name in names},
+            measurement_busy=lambda: False, active_in_place_model=lambda: None,
+            refresh=lambda keep_selection: None, update_hardware_status=statuses.append,
+        )
+
+        BenesApp.set_all_switches(app, "zero")
+        self.assertEqual(sent[-1], dict.fromkeys(names, 0.0))
+        self.assertEqual(app.zero_volt_switches, set(names))
+        self.assertTrue(all(network.states.values()))
+
+        BenesApp.set_all_switches(app, "cross")
+        self.assertEqual(sent[-1][names[0]], 0.0)
+        self.assertEqual(sent[-1][names[1]], 1.1)
+        self.assertFalse(app.zero_volt_switches)
+        self.assertTrue(all(network.states.values()))
+
+        BenesApp.set_all_switches(app, "bar")
+        self.assertEqual(sent[-1][names[0]], 2.0)
+        self.assertTrue(all(not crossed for crossed in network.states.values()))
+        self.assertEqual(len(sent), 3)
+        self.assertIn(f"All {len(names)} switches set to bar", statuses[-1])
+
+    def test_all_bar_refuses_the_whole_command_when_one_calibration_is_missing(self):
+        network = BenesNetwork()
+        names = tuple(network.switches)
+        calibration = {name: {"cross": 0.0, "straight": 2.0} for name in names}
+        calibration[names[-1]]["straight"] = None
+        sent = []
+        app = SimpleNamespace(
+            network=network,
+            controller=SimpleNamespace(settings={"calibration": calibration},
+                                       drive_unpaced=lambda voltages: sent.append(voltages)),
+            zero_volt_switches=set(), voltage_vars={}, measurement_busy=lambda: False,
+            active_in_place_model=lambda: None, refresh=lambda **_: None,
+            update_hardware_status=lambda *_: None,
+        )
+        before = dict(network.states)
+        with patch("benes.gui.routing.messagebox.showerror") as error:
+            BenesApp.set_all_switches(app, "bar")
+        self.assertFalse(sent)
+        self.assertEqual(network.states, before)
+        self.assertIn(names[-1], error.call_args.args[1])
+
 
 class BNCReferenceTests(unittest.TestCase):
     def reference_app(self, measure_error=None):
@@ -447,6 +515,42 @@ class ShutdownTests(unittest.TestCase):
         self.assertIsNone(app.hp_meter_session)
         self.assertEqual(errors, ["Newport slot 3 laser: timeout: not confirmed off",
                                   "Voltage board did not disconnect: port vanished"])
+
+
+class JDSUManualControlTests(unittest.TestCase):
+    @staticmethod
+    def variable(initial):
+        value = [initial]
+        return SimpleNamespace(get=lambda: value[0], set=lambda new: value.__setitem__(0, new))
+
+    def test_direct_mapped_port_updates_both_output_pickers(self):
+        app = SimpleNamespace(
+            osa_output_switch=SimpleNamespace(output_for_channel=lambda channel: 3),
+            osa_switch_manual_channel_var=self.variable("1"),
+            osa_output_var=self.variable("None"), osa_switch_output_var=self.variable("1"),
+            _syncing_osa_output=False, draw=lambda: None)
+
+        output = HardwareMixin._sync_manual_jdsu_output(app, 9)
+
+        self.assertEqual(output, 3)
+        self.assertEqual(app.osa_switch_manual_channel_var.get(), "9")
+        self.assertEqual(app.osa_output_var.get(), "3")
+        self.assertEqual(app.osa_switch_output_var.get(), "3")
+        self.assertFalse(app._syncing_osa_output)
+
+    def test_direct_unmapped_port_clears_the_logical_routing_marker(self):
+        app = SimpleNamespace(
+            osa_output_switch=SimpleNamespace(output_for_channel=lambda channel: None),
+            osa_switch_manual_channel_var=self.variable("1"),
+            osa_output_var=self.variable("2"), osa_switch_output_var=self.variable("2"),
+            _syncing_osa_output=False, draw=lambda: None)
+
+        output = HardwareMixin._sync_manual_jdsu_output(app, 16)
+
+        self.assertIsNone(output)
+        self.assertEqual(app.osa_switch_manual_channel_var.get(), "16")
+        self.assertEqual(app.osa_output_var.get(), "None")
+        self.assertEqual(app.osa_switch_output_var.get(), "2")
 
 
 class DatasetFolderTests(unittest.TestCase):

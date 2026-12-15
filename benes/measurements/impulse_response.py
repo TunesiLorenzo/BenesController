@@ -14,6 +14,7 @@ import math
 import random
 from pathlib import Path
 
+from benes.measurements.timed_capture import capture_schedule
 from benes.measurements.toggle_transient import notch_filter
 
 
@@ -46,7 +47,7 @@ def _reaverage(result, values):
 
 def run_impulse_response(meter, controller, lows, highs, pulse_s, recovery_s, repeats,
                          pre_s=0.005, stop=None, progress=None, jitter_s=0.0, seed=None):
-    """Apply repeated low->high->low pulses while continuously capturing A0.
+    """Apply repeated low->high->low pulses while continuously capturing the detector waveform.
 
     ``recovery_s`` is the minimum low-level time between pulses.  Optional
     random delay is added between pulses to decorrelate mechanical vibration.
@@ -84,7 +85,10 @@ def run_impulse_response(meter, controller, lows, highs, pulse_s, recovery_s, re
     total_s = cursor
     try:
         controller.drive_unpaced(lows)
-        capture = meter.capture_with_events(total_s, events, stop=stop, progress=progress)
+        # Blocks of whole pulses, so a transfer pause never lengthens a pulse.
+        capture = capture_schedule(meter, total_s, events, lead_s=max(2 * pre_s, 0.01),
+                                   initial=lambda: controller.drive_unpaced(lows), group=2,
+                                   stop=stop, progress=progress)
     finally:
         restore_error = None
         for name, voltage in previous.items():
@@ -97,7 +101,12 @@ def run_impulse_response(meter, controller, lows, highs, pulse_s, recovery_s, re
 
     period = capture["sample_period_s"]
     if not period:
-        raise RuntimeError("The Arduino returned no samples")
+        raise RuntimeError("The detector returned no timed samples")
+    shortest_level = min(pulse_s, recovery_s)
+    if period > shortest_level / 4:
+        raise RuntimeError(
+            f"The detector trace is too sparse ({period * 1000:.3g} ms/sample for a "
+            f"{shortest_level * 1000:g} ms shortest level); reduce repeats or the timing")
     pre = max(1, round(min(pre_s, recovery_s / 2) / period))
     # End just before the following pulse; the final recovery has the same size.
     post = max(2, int((pulse_s + recovery_s) / period) - 1)
@@ -144,6 +153,7 @@ def draw_impulse(axes, result, latency_ms=None, title=None, color="#2bb39a", bas
     for axis in axes:
         axis.clear()
     times, mean, count = result["time_ms"], result["mean"], result["count"]
+    unit = result.get("signal_unit", "ADC")
     if mean:
         se = [value / math.sqrt(count) for value in result["std"]]
         for axis in (average, early):
@@ -172,7 +182,7 @@ def draw_impulse(axes, result, latency_ms=None, title=None, color="#2bb39a", bas
         axis.axhline(0, color="#9baec6", linewidth=0.5)
         if latency_ms is not None:
             axis.axvline(latency_ms, color="#ff9f6b", linewidth=0.9, linestyle=":", label="edge latency (est.)")
-        axis.set(xlabel="Time from pulse-on PC write [ms]", ylabel="Delta A0 [ADC]")
+        axis.set(xlabel="Time from pulse-on PC write [ms]", ylabel=f"Detector change [{unit}]")
         axis.grid(True, alpha=0.4)
         axis.legend(fontsize=7)
     average.set_title("Averaged impulse response (+/-1 s.e.)")
@@ -190,7 +200,7 @@ def draw_impulse(axes, result, latency_ms=None, title=None, color="#2bb39a", bas
             break
         trace.axvline(index * period_ms, color="#c792ea" if number % 2 else "#53dfbb",
                       linewidth=0.8, linestyle="--")
-    trace.set(xlabel="Capture time [ms]", ylabel="A0 [ADC]", title="Raw trace, first pulses")
+    trace.set(xlabel="Capture time [ms]", ylabel=f"Detector signal [{unit}]", title="Raw trace, first pulses")
     trace.grid(True, alpha=0.4)
     if title:
         average.figure.suptitle(title, fontsize=10)
@@ -216,7 +226,7 @@ def save_impulse_response(result, folder, context=None):
     jumps = set(result["jump_indices"])
     with open(folder / "trace.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(("index", "time_ms", "adc", "jump"))
+        writer.writerow(("index", "time_ms", "signal_value", "jump"))
         for index, value in enumerate(result["values"]):
             writer.writerow((index, f"{index * period * 1000:.4f}", value, int(index in jumps)))
     with open(folder / "events.csv", "w", newline="", encoding="utf-8") as handle:
@@ -234,6 +244,7 @@ def save_impulse_response(result, folder, context=None):
                                              "completed_pulses", "sample_period_s", "elapsed_s",
                                              "skipped_bytes", "jitter_s", "seed")}
     settings.update(samples=len(result["values"]), averaged_pulses=result["count"],
+                    signal_unit=result.get("signal_unit", "ADC"), detector=result.get("detector"),
                     jump_flags=len(result["jump_indices"]), summary=summarize_impulse(result),
                     note="t = 0 is the pulse-on PC write; USB and board latency delay the physical edge.",
                     **(context or {}))

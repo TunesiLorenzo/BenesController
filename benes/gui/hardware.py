@@ -51,13 +51,15 @@ class HardwareMixin:
         hardware_tabs.pack(fill="both", expand=True, padx=18, pady=16)
         voltage_page = ttk.Frame(hardware_tabs)
         osa_page = ttk.Frame(hardware_tabs)
+        jdsu_page = ttk.Frame(hardware_tabs)
         meter_page = ttk.Frame(hardware_tabs)
         arduino_page = ttk.Frame(hardware_tabs)
         hp_page = ttk.Frame(hardware_tabs)
         self.newport_tab = ttk.Frame(hardware_tabs)
         scan_page = ttk.Frame(hardware_tabs)
         hardware_tabs.add(voltage_page, text="Voltage board")
-        hardware_tabs.add(osa_page, text="OSA & output switch")
+        hardware_tabs.add(osa_page, text="OSA")
+        hardware_tabs.add(jdsu_page, text="JDSU switch")
         hardware_tabs.add(meter_page, text="DSO-X 2022A")
         hardware_tabs.add(arduino_page, text="Arduino comparison")
         hardware_tabs.add(hp_page, text="HP 8152A meter")
@@ -132,17 +134,37 @@ class HardwareMixin:
         ttk.Label(live_controls, text="Saves every spectrum to CSV; the plot shows the latest 20 traces.",
                   foreground="#9baec6").pack(side="left", padx=8)
 
-        osa_router = ttk.LabelFrame(osa_page, text="OSA output switch", padding=(18, 12))
-        osa_router.pack(fill="x", pady=(12, 0))
+        osa_router = ttk.LabelFrame(jdsu_page, text="JDSU SC optical switch", padding=(18, 12))
+        osa_router.pack(fill="x")
         ttk.Label(osa_router, text="Measurement routines select and verify the JDSU channel automatically.",
                   foreground="#9baec6").grid(
-            row=0, column=0, columnspan=2, sticky="w")
+            row=0, column=0, columnspan=6, sticky="w")
         self.osa_port_read_button = ttk.Button(osa_router)
         self.osa_all_outputs_button = ttk.Button(osa_router)
         ttk.Button(osa_router, text="Selector setup…", command=self.show_osa_output_switch_setup).grid(
             row=1, column=0, sticky="w", pady=(10, 0))
+        self.osa_switch_connect_button = ttk.Button(
+            osa_router, text="Connect", command=self.connect_osa_output_switch)
+        self.osa_switch_connect_button.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(10, 0))
+        self.osa_switch_disconnect_button = ttk.Button(
+            osa_router, text="Disconnect", command=self.disconnect_osa_output_switch, state="disabled")
+        self.osa_switch_disconnect_button.grid(row=1, column=2, sticky="w", padx=(8, 0), pady=(10, 0))
+        ttk.Label(osa_router, text="Manual JDSU port").grid(row=2, column=0, sticky="w", pady=(12, 0))
+        self.osa_switch_manual_channel_box = ttk.Combobox(
+            osa_router, textvariable=self.osa_switch_manual_channel_var,
+            values=tuple(map(str, JDSU_CHANNELS)), state="disabled", width=6)
+        self.osa_switch_manual_channel_box.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(12, 0))
+        self.osa_switch_manual_select_button = ttk.Button(
+            osa_router, text="Switch port", command=self.select_manual_jdsu_channel, state="disabled")
+        self.osa_switch_manual_select_button.grid(row=2, column=2, sticky="w", padx=(8, 0), pady=(12, 0))
+        self.osa_switch_manual_read_button = ttk.Button(
+            osa_router, text="Read current", command=self.read_manual_jdsu_channel, state="disabled")
+        self.osa_switch_manual_read_button.grid(row=2, column=3, sticky="w", padx=(8, 0), pady=(12, 0))
+        ttk.Label(osa_router, text=("Direct control accepts all 16 physical ports; automatic scans still use "
+                                    "the saved output mapping."), foreground="#9baec6", wraplength=650).grid(
+            row=3, column=0, columnspan=6, sticky="w", pady=(5, 0))
         ttk.Label(osa_router, textvariable=self.osa_switch_status_var, wraplength=650).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            row=4, column=0, columnspan=6, sticky="w", pady=(10, 0))
 
         scope = ttk.LabelFrame(meter_page, text="Agilent DSO-X 2022A detector input", padding=(18, 12))
         scope.pack(fill="x")
@@ -1668,6 +1690,7 @@ class HardwareMixin:
 
         def done():
             self.osa_switch_status_var.set(f"OSA output switch connected: {switch.settings['resource']}")
+            self.refresh_osa_switch_controls()
 
         return connect, done
 
@@ -1711,6 +1734,7 @@ class HardwareMixin:
                 self.set_device_status(key, "connected", True)
             elif not connected and text.startswith("connected"):
                 self.set_device_status(key, "disconnected")
+        self.refresh_osa_switch_controls()
         self.refresh_global_detector_status()
 
     def device_connected_now(self, key):
@@ -1777,6 +1801,7 @@ class HardwareMixin:
         # Routed only now: the other devices share the GPIB bus while connecting.
         if self.osa_output_switch.connected and self.osa_output_switch.routed_output is None:
             self.route_shown_osa_output()
+        self.refresh_osa_switch_controls()
         self.connect_all_button.configure(state="normal")
         self.finish_activity("devices", "Devices connected" if not failures else
                              f"{len(failures)} device(s) not connected: "
@@ -1793,14 +1818,25 @@ class HardwareMixin:
                 parent=self)
 
     def connect_osa_output_switch(self):
+        if self.measurement_busy() or self._jdsu_manual_busy:
+            self.osa_switch_status_var.set("Wait for the current measurement or JDSU command to finish.")
+            return
         if not self.save_osa_output_switch_settings():
             return
+        self._jdsu_manual_busy = True
+        self.refresh_osa_switch_controls()
         try:
             self.osa_output_switch.connect()
         except Exception as error:
             # PyVISA raises its own error types for GPIB faults.
+            self._jdsu_manual_busy = False
+            self.refresh_osa_switch_controls()
+            self.set_device_status("jdsu", f"not connected: {error}", False)
             messagebox.showerror("OSA output switch", str(error), parent=self)
             return
+        self._jdsu_manual_busy = False
+        self.refresh_osa_switch_controls()
+        self.set_device_status("jdsu", f"connected · {self.osa_output_switch.settings['resource']}", True)
         self.osa_switch_status_var.set(
             f"OSA output switch connected: {self.osa_output_switch.settings['resource']}. "
             "Measurement routines choose their output automatically.")
@@ -1821,8 +1857,88 @@ class HardwareMixin:
         self.route_osa_output(output)
 
     def disconnect_osa_output_switch(self):
+        if self.measurement_busy() or self._jdsu_manual_busy:
+            self.osa_switch_status_var.set("Wait for the current measurement or JDSU command to finish.")
+            return
         self.osa_output_switch.disconnect()
         self.osa_switch_status_var.set("OSA output switch disconnected")
+        self.set_device_status("jdsu", "disconnected")
+        self.refresh_osa_switch_controls()
+
+    def refresh_osa_switch_controls(self):
+        """Keep the dedicated JDSU controls consistent with connection and busy state."""
+        if not hasattr(self, "osa_switch_connect_button"):
+            return
+        connected = self.osa_output_switch.connected
+        busy = bool(self._jdsu_manual_busy or self.measurement_busy()
+                    or getattr(self, "_connecting_devices", False))
+        self.osa_switch_connect_button.configure(state="normal" if not connected and not busy else "disabled")
+        self.osa_switch_disconnect_button.configure(state="normal" if connected and not busy else "disabled")
+        manual_state = "normal" if connected and not busy else "disabled"
+        self.osa_switch_manual_channel_box.configure(state="readonly" if connected and not busy else "disabled")
+        self.osa_switch_manual_select_button.configure(state=manual_state)
+        self.osa_switch_manual_read_button.configure(state=manual_state)
+
+    def _sync_manual_jdsu_output(self, channel):
+        """Reflect a direct physical selection in the logical output controls when mapped."""
+        output = self.osa_output_switch.output_for_channel(channel)
+        self.osa_switch_manual_channel_var.set(str(channel))
+        self._syncing_osa_output = True
+        try:
+            if output is None:
+                self.osa_output_var.set("None")
+            else:
+                self.osa_output_var.set(str(output))
+                self.osa_switch_output_var.set(str(output))
+        finally:
+            self._syncing_osa_output = False
+        self.draw()
+        return output
+
+    def _finish_manual_jdsu_command(self, channel, error, action):
+        self._jdsu_manual_busy = False
+        self.refresh_osa_switch_controls()
+        if error is not None:
+            self.osa_switch_status_var.set(f"JDSU {action} failed: {error}")
+            messagebox.showerror("JDSU output switch", str(error), parent=self)
+            return
+        output = self._sync_manual_jdsu_output(channel)
+        mapped = "unmapped" if output is None else f"mapped to Benes output {output}"
+        self.osa_switch_status_var.set(f"JDSU physical port {channel} selected ({mapped}).")
+
+    def _run_manual_jdsu_command(self, action, command):
+        if self.measurement_busy() or self._jdsu_manual_busy:
+            self.osa_switch_status_var.set("Wait for the current measurement or JDSU command to finish.")
+            return
+        if not self.osa_output_switch.connected:
+            self.osa_switch_status_var.set("Connect the OSA output switch first.")
+            return
+        self._jdsu_manual_busy = True
+        self.refresh_osa_switch_controls()
+        self.osa_switch_status_var.set(f"JDSU {action}…")
+
+        def worker():
+            try:
+                channel, error = command(), None
+            except Exception as failure:
+                channel, error = None, str(failure) or type(failure).__name__
+            self.after(0, lambda: self._finish_manual_jdsu_command(channel, error, action))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def select_manual_jdsu_channel(self):
+        try:
+            channel = int(self.osa_switch_manual_channel_var.get())
+            if channel not in JDSU_CHANNELS:
+                raise ValueError
+        except (TypeError, ValueError):
+            messagebox.showerror("JDSU output switch", "Choose a JDSU port from 1 to 16.", parent=self)
+            return
+        self._run_manual_jdsu_command(
+            f"switching to physical port {channel}", lambda: self.osa_output_switch.select_channel(channel))
+
+    def read_manual_jdsu_channel(self):
+        self._run_manual_jdsu_command("reading current physical port", self.osa_output_switch.current_channel)
 
     def osa_output_chosen(self, variable):
         """Mirror an OSA output choice to the other picker and route the JDSU to it."""
@@ -1853,6 +1969,7 @@ class HardwareMixin:
                                        f"to the OSA via JDSU channel {channel}...")
 
         def routed():
+            self.osa_switch_manual_channel_var.set(str(channel))
             self.osa_switch_status_var.set(
                 f"OSA sampling output {output} (fiber {fiber_number(output)}) via JDSU channel {channel}")
             self.request_idle_osa_continuous()

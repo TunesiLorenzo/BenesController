@@ -91,6 +91,33 @@ class InPlaceDetectorTests(unittest.TestCase):
         app.newport_controller.read_states.assert_called_once_with()
         self.assertEqual(app.newport_panel.render.call_count, 2)
 
+    def test_meter_optimizer_reads_hp_directly_without_scope_or_bnc_reference(self):
+        configured = []
+        hp = SimpleNamespace(read_dbm_or_none=Mock(return_value=-10.0))
+        options = {"resource": "GPIB0::23::INSTR", "channel": "A",
+                   "wavelength_nm": 1550.0, "range": "-40"}
+        app = SimpleNamespace(
+            controller=SimpleNamespace(connected=True), hp_meter_session=hp,
+            hp_meter_session_options=options, hp_meter_busy=None,
+            newport_controller=SimpleNamespace(connected=False), source=2,
+            network=SimpleNamespace(size=6),
+            detection_position_var=SimpleNamespace(get=lambda: "Output 4"),
+            osa_output_switch=SimpleNamespace(connected=False),
+            configure_hp_meter=lambda meter, settings: configured.append((meter, dict(settings))),
+        )
+
+        setup = RoutingMixin.meter_optimizer_setup(app)
+        read, light, select_output = setup.open()
+        self.assertAlmostEqual(read(), 0.1)
+        self.assertIsNone(light)
+        self.assertIsNone(select_output)
+        self.assertEqual(configured[0][1]["range"], "Auto")
+        self.assertEqual(setup.close(), [])
+        self.assertEqual(configured[-1][1], options)
+        self.assertEqual(setup.sources, [2])
+        self.assertEqual(setup.fixed_output, 3)
+        self.assertIn("GPIB", setup.detector)
+
 
 class InPlaceCleanupTests(unittest.TestCase):
     def test_failure_and_stop_restore_output_and_unlock_detector(self):

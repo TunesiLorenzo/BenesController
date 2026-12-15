@@ -20,6 +20,17 @@ DEFAULT_CEILING_V = 10.0
 EXPECTED_MODEL = "DSO-X 2022A"
 MAX_POINTS = 1_000_000
 MAX_SPAN_S = 500.0
+# Timed (heater-event) captures are split into blocks of at most this length.
+# Measured on the 2022A in high-resolution mode: a 1.05 s screen holds
+# 26 250 points (40 us); 2.07 s holds 20 691 (100 us).
+TIMED_BLOCK_S = 1.0
+# The record runs a little past the requested span so USB latency of the
+# force-trigger write never cuts the end of the schedule.
+TIMED_SPAN_MARGIN = 1.05
+MIN_V_PER_DIV = 0.001
+MAX_V_PER_DIV = 5.0
+MIN_FIT_SPAN_V = 0.02
+CLIP_EDGE_FRACTION = 0.01
 
 
 class DSOX2022APowerMeter:
@@ -31,6 +42,7 @@ class DSOX2022APowerMeter:
     """
 
     supports_timed_events = True
+    max_capture_s = TIMED_BLOCK_S
 
     def __init__(self, config_path: Path | None = None,
                  resource_manager_factory: Callable[[], object] | None = None):
@@ -269,24 +281,30 @@ class DSOX2022APowerMeter:
             raise RuntimeError("Connect the DSO-X 2022A first")
         return self.scope
 
-    def _configure_waveform_transfer(self) -> None:
+    def _configure_waveform_transfer(self, points: int | str | None = None) -> None:
         scope = self._require_scope()
         channel = self.settings["channel"]
         scope.write(":TIMebase:MODE MAIN")
         scope.write(f":WAVeform:SOURce CHANnel{channel}")
-        scope.write(":WAVeform:FORMat BYTE")
+        # 16-bit transfer: BYTE would truncate high-resolution acquisitions
+        # back to the raw 8-bit ADC codes.
+        scope.write(":WAVeform:FORMat WORD")
+        scope.write(":WAVeform:BYTeorder LSBFirst")
         scope.write(":WAVeform:UNSigned 1")
         scope.write(":WAVeform:POINts:MODE RAW")
-        scope.write(f":WAVeform:POINts {self.settings['points']}")
+        if points is None:
+            points = self.settings["points"]
+        # "MAXimum" returns the whole stored record.
+        scope.write(f":WAVeform:POINts {points if isinstance(points, str) else int(points)}")
 
-    def _waveform_volts(self) -> tuple[list[float], list[float]]:
+    def _waveform_volts(self, points: int | str | None = None) -> tuple[list[float], list[float]]:
         scope = self._require_scope()
-        self._configure_waveform_transfer()
+        self._configure_waveform_transfer(points)
         preamble = scope.query_ascii_values(":WAVeform:PREamble?")
         if len(preamble) < 10:
             raise RuntimeError(f"DSO-X returned an incomplete waveform preamble ({len(preamble)} fields)")
         raw = scope.query_binary_values(
-            ":WAVeform:DATA?", datatype="B", is_big_endian=False, container=list,
+            ":WAVeform:DATA?", datatype="H", is_big_endian=False, container=list,
         )
         if not raw:
             raise RuntimeError("DSO-X returned an empty waveform")
@@ -301,6 +319,9 @@ class DSOX2022APowerMeter:
         scope.timeout = max(5000, int(duration * 4000 + 3000))
         scope.write(":TIMebase:MODE MAIN")
         scope.write(f":TIMebase:RANGe {duration:.12g}")
+        # Undo a timed capture's left-edge trigger placement.
+        scope.write(":TIMebase:REFerence CENTer")
+        scope.write(":TIMebase:POSition 0")
         scope.write(":TRIGger:SWEep AUTO")
         scope.write(f":DIGitize CHANnel{self.settings['channel']}")
         scope.query("*OPC?")
@@ -357,15 +378,112 @@ class DSOX2022APowerMeter:
         period = times[1] - times[0] if len(times) > 1 else None
         return [(value, False) for value in values], {"sample_period_s": period}
 
-    def capture_with_events(self, total_s: float, events, stop=None, progress=None) -> dict:
-        """Capture the post-trigger waveform while executing timed heater actions.
+    # -- vertical range ------------------------------------------------------
 
-        The scope is armed with twice the requested span and force-triggered at
-        the centre, leaving approximately ``total_s`` of post-trigger record.
-        Event indices are derived from the waveform sample interval.
+    def vertical_state(self) -> tuple[float, float]:
+        """Return the detector channel's ``(volts/div, offset volts)``."""
+        scope = self._require_scope()
+        channel = self.settings["channel"]
+        return (float(scope.query(f":CHANnel{channel}:SCALe?")),
+                float(scope.query(f":CHANnel{channel}:OFFSet?")))
+
+    def restore_vertical(self, state: tuple[float, float]) -> None:
+        with self._read_lock:
+            self._set_vertical(*state)
+
+    def _set_vertical(self, scale: float, offset: float) -> None:
+        scope = self._require_scope()
+        channel = self.settings["channel"]
+        scale = min(MAX_V_PER_DIV, max(MIN_V_PER_DIV, float(scale)))
+        # Scale first: the allowed offset range depends on it.
+        scope.write(f":CHANnel{channel}:SCALe {scale:.6g}")
+        scope.write(f":CHANnel{channel}:OFFSet {float(offset):.6g}")
+
+    @staticmethod
+    def _clipped_count(values, state: tuple[float, float]) -> int:
+        """Samples at (or within 1 % of) the top or bottom of the 8-division screen."""
+        scale, offset = state
+        span = 8 * scale
+        top = offset + span / 2 - CLIP_EDGE_FRACTION * span
+        bottom = offset - span / 2 + CLIP_EDGE_FRACTION * span
+        return sum(1 for value in values if not math.isfinite(value) or value >= top or value <= bottom)
+
+    def fit_vertical(self, values, clipped: bool = False) -> bool:
+        """Re-centre the detector channel on ``values``; return whether it changed.
+
+        ``clipped`` widens the range at least four times, because a clipped
+        trace under-reports its own span.  Otherwise the range only tightens,
+        and only when the signal uses less than half of the screen, leaving
+        the signal about 40 % of the screen height.
+        """
+        finite = [value for value in values if math.isfinite(value)]
+        if not finite:
+            return False
+        low, high = min(finite), max(finite)
+        with self._read_lock:
+            scale, _offset = self.vertical_state()
+            if clipped:
+                if scale >= MAX_V_PER_DIV:
+                    return False
+                new_scale = max(scale * 4, (high - low) * 2 / 8)
+            else:
+                span = max((high - low) * 2.5, MIN_FIT_SPAN_V)
+                if span >= 8 * scale / 2:
+                    return False
+                new_scale = span / 8
+            self._set_vertical(new_scale, (high + low) / 2)
+        return True
+
+    def prepare_timed_capture(self, attempts: int = 5) -> None:
+        """Fit the vertical range around the present (heaters idle) signal.
+
+        The fit is tight; a timed capture that clips is widened and repeated
+        by the caller (see ``benes.measurements.timed_capture``).
+        """
+        with self._read_lock:
+            for _attempt in range(attempts):
+                _times, values = self._acquire(0.05)
+                if not self._clipped_count(values, self.vertical_state()):
+                    self.fit_vertical(values)
+                    return
+                if not self.fit_vertical(values, clipped=True):
+                    break
+        raise RuntimeError("The detector signal clips the DSO-X screen even at the widest vertical range")
+
+    # -- timed capture -------------------------------------------------------
+
+    def _query_int(self, command: str) -> int:
+        return int(float(self._require_scope().query(command).strip()))
+
+    def _wait_for(self, condition, timeout_s: float, message: str) -> None:
+        deadline = time.perf_counter() + timeout_s
+        while not condition():
+            if time.perf_counter() >= deadline:
+                raise RuntimeError(message)
+            time.sleep(0.01)
+
+    def capture_with_events(self, total_s: float, events, stop=None, progress=None) -> dict:
+        """Capture ``total_s`` of waveform from a forced trigger while firing timed heater actions.
+
+        The trigger sits at the left edge of the record, so the scope needs no
+        pre-trigger fill: it arms at once and t = 0 is the force-trigger
+        write.  (A centred trigger would only fire after half the window had
+        been recorded, putting every heater edge in the discarded half.)
+        Acquisition is high-resolution with 16-bit transfer of the whole
+        record.  The scope is stopped once the span has elapsed (``*OPC?``
+        does not wait for a ``:SINGle`` acquisition) and ``:TER?`` confirms
+        the trigger.  ``clipped_count`` reports samples
+        at the edge of the screen.  Long schedules should go through
+        ``benes.measurements.timed_capture.capture_schedule``, which splits
+        them into ``max_capture_s`` blocks.
         """
         if not math.isfinite(total_s) or total_s <= 0:
             raise ValueError("Capture duration must be positive and finite")
+        span = total_s * TIMED_SPAN_MARGIN
+        if span > MAX_SPAN_S:
+            raise ValueError(
+                f"A timed DSO-X capture must be no longer than {MAX_SPAN_S / TIMED_SPAN_MARGIN:.4g} s; "
+                "reduce the cycle count or half-period")
         scheduled = sorted(events, key=lambda event: event[0])
         if any(not 0 <= float(when) <= total_s for when, _action in scheduled):
             raise ValueError("Timed events must fall within the capture duration")
@@ -373,42 +491,71 @@ class DSOX2022APowerMeter:
             if self._calibration_capture:
                 raise RuntimeError("The DSO-X is busy with a calibration capture")
             scope = self._require_scope()
-            scope.timeout = max(5000, int(total_s * 4000 + 3000))
-            scope.write(":STOP")
-            scope.write(":TIMebase:MODE MAIN")
-            scope.write(f":TIMebase:RANGe {2 * total_s:.12g}")
-            scope.write(":TIMebase:POSition 0")
-            scope.write(":TRIGger:SWEep NORMal")
-            scope.write(":SINGle")
-            time.sleep(min(0.02, total_s / 20))
-            scope.write(":TRIGger:FORCe")
-            start = time.perf_counter()
-            fired_at = []
-            pending = 0
-            next_progress = start + 0.25
-            cancelled = False
-            while True:
-                now = time.perf_counter()
-                elapsed = now - start
-                if stop is not None and stop.is_set():
-                    cancelled = True
-                    scope.write(":STOP")
-                    break
-                while pending < len(scheduled) and elapsed >= scheduled[pending][0]:
-                    scheduled[pending][1]()
-                    fired_at.append(time.perf_counter() - start)
-                    pending += 1
+            vertical = self.vertical_state()
+            trigger_source = scope.query(":TRIGger:EDGE:SOURce?").strip()
+            scope.timeout = max(5000, int(span * 4000 + 3000))
+            try:
+                scope.write(":STOP")
+                scope.write(":TIMebase:MODE MAIN")
+                scope.write(":ACQuire:TYPE HRESolution")
+                scope.write(f":TIMebase:RANGe {span:.12g}")
+                # Reference one division from the left, delayed by one
+                # division: the screen starts exactly at the trigger.
+                scope.write(":TIMebase:REFerence LEFT")
+                scope.write(f":TIMebase:POSition {span / 10:.12g}")
+                scope.write(":TRIGger:SWEep NORMal")
+                # With a CH1 edge trigger this firmware (01.21) never arms
+                # after the vertical range changes; the forced trigger does
+                # not need a source, and the open EXT input never fires.
+                scope.write(":TRIGger:EDGE:SOURce EXTernal")
+                # Reading the latched arm/trigger events clears them.
+                scope.query(":TER?")
+                scope.query(":AER?")
+                scope.write(":SINGle")
+                self._wait_for(lambda: self._query_int(":AER?") == 1, 5.0 + span,
+                               "The DSO-X did not arm for the timed capture")
+                scope.write(":TRIGger:FORCe")
+                start = time.perf_counter()
+                fired_at = []
+                pending = 0
+                next_progress = start + 0.25
+                cancelled = False
+                while True:
                     now = time.perf_counter()
                     elapsed = now - start
-                if elapsed >= total_s:
-                    break
-                if progress is not None and now >= next_progress:
-                    progress(elapsed, 0)
-                    next_progress = now + 0.25
-                time.sleep(min(0.001, max(0.0, total_s - elapsed)))
-            if not cancelled:
-                scope.query("*OPC?")
-            times, values = self._waveform_volts()
+                    if stop is not None and stop.is_set():
+                        cancelled = True
+                        break
+                    while pending < len(scheduled) and elapsed >= scheduled[pending][0]:
+                        scheduled[pending][1]()
+                        fired_at.append(time.perf_counter() - start)
+                        pending += 1
+                        now = time.perf_counter()
+                        elapsed = now - start
+                    if elapsed >= total_s:
+                        break
+                    if progress is not None and now >= next_progress:
+                        progress(elapsed, 0)
+                        next_progress = now + 0.25
+                    time.sleep(min(0.001, max(0.0, total_s - elapsed)))
+                if not cancelled:
+                    # The scope keeps acquiring ~2x the screen after the
+                    # trigger; once the screen span is recorded, stopping
+                    # leaves the same complete record and saves seconds.
+                    remaining = span + 0.1 - (time.perf_counter() - start)
+                    if remaining > 0:
+                        time.sleep(remaining)
+                scope.write(":STOP")
+                self._wait_for(lambda: not self._query_int(":OPERegister:CONDition?") & 8, 5.0,
+                               "The DSO-X timed capture did not stop")
+                if not cancelled and self._query_int(":TER?") != 1:
+                    raise RuntimeError("The DSO-X never triggered; the forced trigger was not accepted")
+                times, values = self._waveform_volts("MAXimum")
+            finally:
+                try:
+                    scope.write(f":TRIGger:EDGE:SOURce {trigger_source}")
+                except Exception:
+                    pass
 
         if len(times) > 1:
             period = abs(times[1] - times[0])
@@ -425,9 +572,13 @@ class DSOX2022APowerMeter:
         elapsed_s = min(total_s, time.perf_counter() - start)
         return {
             "values": post_values,
+            "signal_unit": "V",
+            "detector": "DSO-X 2022A",
             "jump_indices": [],
             "events": marks,
             "elapsed_s": elapsed_s,
             "sample_period_s": period,
             "skipped_bytes": 0,
+            "clipped_count": self._clipped_count(post_values, vertical),
+            "volts_per_div": vertical[0],
         }

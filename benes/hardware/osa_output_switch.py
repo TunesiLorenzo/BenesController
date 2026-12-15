@@ -147,6 +147,14 @@ class OSAOutputSwitch:
     def mapped_outputs(self) -> list[int]:
         return [output for output in OUTPUTS if self.settings["channel_map"][str(output)] is not None]
 
+    def output_for_channel(self, channel: object) -> int | None:
+        """Return the Benes output mapped to a physical JDSU channel, if any."""
+        channel = int(channel)
+        if channel not in JDSU_CHANNELS:
+            raise ValueError(f"JDSU channel must be from 1 to {JDSU_CHANNELS[-1]}")
+        return next((output for output in OUTPUTS
+                     if self.settings["channel_map"][str(output)] == channel), None)
+
     def connect(self) -> None:
         if self.connected:
             return
@@ -211,10 +219,25 @@ class OSAOutputSwitch:
         if actual != channel:
             raise RuntimeError(f"Requested JDSU channel {channel}, but the switch reports {actual}")
 
-    def select_output(self, output: object, *, extra_settle_s: float | None = None) -> int:
-        """Route one output, confirm settled readback, then apply any extra wait."""
-        output = int(output)
-        channel = self.channel_for(output)
+    def current_channel(self) -> int:
+        """Read the physical JDSU channel and reconcile the cached logical output."""
+        with self._lock:
+            if not self.connected:
+                raise RuntimeError("Connect the OSA output switch first")
+            channel = int(self.instrument.query("CLOSE?").strip())
+            if channel not in JDSU_CHANNELS:
+                raise RuntimeError(f"JDSU switch reports invalid channel {channel}")
+            self.routed_output = self.output_for_channel(channel)
+            self.settings["selected_output"] = self.routed_output
+            return channel
+
+    def select_channel(self, channel: object, *, extra_settle_s: float | None = None) -> int:
+        """Select any physical JDSU channel, including one not mapped to a Benes output."""
+        if isinstance(channel, bool):
+            raise ValueError(f"JDSU channel must be from 1 to {JDSU_CHANNELS[-1]}")
+        channel = int(channel)
+        if channel not in JDSU_CHANNELS:
+            raise ValueError(f"JDSU channel must be from 1 to {JDSU_CHANNELS[-1]}")
         settle_s = self.settings["settle_s"] if extra_settle_s is None else float(extra_settle_s)
         if not 0 <= settle_s <= 60:
             raise ValueError("Extra JDSU settling time must be between 0 and 60 seconds")
@@ -222,8 +245,8 @@ class OSAOutputSwitch:
             if not self.connected:
                 raise RuntimeError("Connect the OSA output switch first")
             self._close_channel(channel)
-            self.routed_output = output
-            self.settings["selected_output"] = output
+            self.routed_output = self.output_for_channel(channel)
+            self.settings["selected_output"] = self.routed_output
             try:
                 self.save()
             except PermissionError:
@@ -232,6 +255,13 @@ class OSAOutputSwitch:
                 pass
             if settle_s:
                 self._sleep(settle_s)
+        return channel
+
+    def select_output(self, output: object, *, extra_settle_s: float | None = None) -> int:
+        """Route one output, confirm settled readback, then apply any extra wait."""
+        output = int(output)
+        channel = self.channel_for(output)
+        self.select_channel(channel, extra_settle_s=extra_settle_s)
         return output
 
     def sweep_timing(self, outputs=OUTPUTS, repeats=2):

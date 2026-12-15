@@ -7,13 +7,13 @@ the detected light is linear in its phase:
 
 1. Bright and dark levels are read at the victim's calibrated voltages, and a
    bisection between them finds the voltage at the mid level.
-2. The local slope is measured in ADC per mW of *victim heater power*, by
+2. The local slope is measured in detector-signal units per mW of *victim heater power*, by
    reading the level a little below and above the quadrature power (powers
    from the heater circuit). Any change of the light can then be expressed as
    the victim heater power that would cause it, with no phase sign to track.
 
-Each aggressor is toggled between its two calibrated states with the Arduino
-streaming (``toggle_transient``). In victim-power units:
+Each aggressor is toggled between its two calibrated states while the DSO-X
+records a waveform (``toggle_transient``). In victim-power units:
 
 - the step just after the edge is electrical (shared stage ground); the circuit
   predicts it as the victim's own power change ΔP_victim;
@@ -38,7 +38,7 @@ from datetime import datetime
 from pathlib import Path
 
 from benes.hardware.hp8152a import HPRangeUnavailable, RANGES_DBM
-from benes.measurements.arduino_hp_range import BNC_CLIP_ADC, DEFAULT_HIGH_ADC, DEFAULT_RANGE_SETTLE_S
+from benes.measurements.arduino_hp_range import DEFAULT_HIGH_ADC, DEFAULT_RANGE_SETTLE_S
 from benes.measurements.measurement_control import check_stop, wait
 from benes.measurements.mzi_fit import MZIFit, fit_mzi_response
 from benes.measurements.mzi_probing import stage_distance
@@ -330,7 +330,8 @@ def choose_fixed_range(hp, channel, read_level, high_adc=DEFAULT_HIGH_ADC,
         if level >= high_adc:
             target = range_dbm + 10
             if target not in RANGES_DBM:
-                raise RuntimeError(f"bright reading {level:.1f} ADC is too high even on the {range_dbm} dBm range")
+                raise RuntimeError(
+                    f"bright detector reading {level:.4g} is too high even on the {range_dbm} dBm range")
         elif 10 * level < high_adc and range_dbm - 10 in RANGES_DBM and range_dbm - 10 not in tried:
             target = range_dbm - 10
         else:
@@ -678,15 +679,15 @@ def run_thermal_coupling(controller, network, circuit, plan, meter, lasers, sele
                          half_period_s=1.0, cycles=40, jitter_s=0.024, settle_s=DEFAULT_SETTLE_S,
                          level_s=DEFAULT_LEVEL_S, fast_window_ms=DEFAULT_FAST_WINDOW_MS, edge_ms=DEFAULT_EDGE_MS,
                          verify_opposite_quadrature=False, calibration_root=None,
-                         hp=None, hp_channel=1, stop=None,
+                         hp=None, hp_channel=1, detector_high=DEFAULT_HIGH_ADC, stop=None,
                          on_status=None, on_pair=None, on_progress=None, sleep=time.sleep):
     """Measure every (victim, aggressor) pair of ``plan`` (a ``CrosstalkPlan``); returns the pairs.
 
-    ``meter`` is the Arduino with the raw stream, ``lasers`` a ``LaserBank`` and
+    ``meter`` supplies the time-resolved detector waveform, ``lasers`` a ``LaserBank`` and
     ``select_output(output)`` routes a 0-based output to it. Every heater is
     returned to its previous voltage at the end, also on error.
 
-    ``hp`` is the HP 8152A feeding the Arduino through its BNC. When given, its
+    ``hp`` is the HP 8152A feeding the waveform detector through its BNC. When given, its
     autorange is turned off and each victim probe gets one fixed range, checked
     before every toggle and after; a pair during which it changed is rejected.
     The caller restores the HP settings afterwards.
@@ -700,9 +701,9 @@ def run_thermal_coupling(controller, network, circuit, plan, meter, lasers, sele
                     "jitter_s": jitter_s, "fast_window_ms": list(fast_window_ms), "edge_ms": edge_ms,
                     "slope_delta_mw": SLOPE_DELTA_MW, "verify_opposite_quadrature": verify_opposite_quadrature,
                     "hp_fixed_range": hp is not None, "hp_channel": hp_channel if hp is not None else None,
-                    "hp_high_adc": DEFAULT_HIGH_ADC if hp is not None else None,
+                    "detector_high": detector_high if hp is not None else None,
                     "hp_ranges_dbm": {}}
-    clip_adc = BNC_CLIP_ADC if hp is not None else None
+    clip_adc = detector_high if hp is not None else None
 
     def status(text):
         if on_status is not None:
@@ -712,7 +713,7 @@ def run_thermal_coupling(controller, network, circuit, plan, meter, lasers, sele
         check_stop(stop)
         values = meter.capture_with_events(level_s, [], stop=stop)["values"]
         if not values:
-            raise RuntimeError("The Arduino returned no samples")
+            raise RuntimeError("The waveform detector returned no samples")
         return sum(values) / len(values)
 
     lasers.begin()
@@ -744,7 +745,7 @@ def run_thermal_coupling(controller, network, circuit, plan, meter, lasers, sele
             try:
                 if hp is not None:
                     drive(bright_v)
-                    fixed_range = choose_fixed_range(hp, hp_channel, read_level,
+                    fixed_range = choose_fixed_range(hp, hp_channel, read_level, high_adc=detector_high,
                                                      pause=lambda s: wait(s, stop, sleep))
                     run_settings["hp_ranges_dbm"][f"{victim} · {probe.describe()}"] = fixed_range
                     status(f"{victim}: HP fixed at {fixed_range} dBm, autorange off")

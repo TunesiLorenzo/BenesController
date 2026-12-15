@@ -15,7 +15,7 @@ from benes.gui.calibration import METER_ARDUINO_HP, METER_HP, METER_VIA_JDSU
 from benes.hardware.power_meter import RANGE_TRACKING_OFF
 from benes.measurements.arduino_hp_range import ArduinoHPRangeSweep, measure_bnc_reference
 from benes.measurements.laser_calibration import CalibrationStopped
-from benes.measurements.mzi_characterization import mw_to_dbm
+from benes.measurements.mzi_characterization import dbm_to_mw, mw_to_dbm
 from benes.core.heater_circuit import circuit_for
 from benes.measurements.in_place_model import (DEFAULT_TRAIN, DEFAULT_VALIDATE, cold_table, current_model_path,
                                               load_model, migrate_thermal_results, run_in_place_calibration,
@@ -27,7 +27,7 @@ from benes.paths import app_dir
 
 # Laser changes dominate: about this long per training configuration, and per validation one [s].
 IN_PLACE_TRAIN_S, IN_PLACE_VALIDATE_S = 80, 140
-IN_PLACE_POWER_METER = "Power meter (DSO-X + HP BNC)"
+IN_PLACE_POWER_METER = "Power meter (HP GPIB)"
 IN_PLACE_OSA = "OSA (WDM lines)"
 
 
@@ -87,8 +87,17 @@ class RoutingMixin:
                                           command=self.toggle_voltage_optimizer)
         self.optimize_button.pack(side="left", padx=(0, 12))
         self.build_bench_toggle(controls).pack(side="right", padx=(8, 0))
-        ttk.Button(controls, text="Reset switches", command=self.reset).pack(side="right")
-        ttk.Button(controls, text="Random switches", command=self.randomize).pack(side="right", padx=8)
+
+        switch_controls = ttk.Frame(self.route_tab, padding=(24, 0, 24, 8))
+        switch_controls.pack(fill="x")
+        ttk.Label(switch_controls, text="Set every switch").pack(side="left")
+        ttk.Button(switch_controls, text="All 0 V",
+                   command=lambda: self.set_all_switches("zero")).pack(side="left", padx=(8, 4))
+        ttk.Button(switch_controls, text="All cross",
+                   command=lambda: self.set_all_switches("cross")).pack(side="left", padx=4)
+        ttk.Button(switch_controls, text="All bar",
+                   command=lambda: self.set_all_switches("bar")).pack(side="left", padx=4)
+        ttk.Button(switch_controls, text="Random switches", command=self.randomize).pack(side="left", padx=8)
 
         in_place_controls = ttk.Frame(self.route_tab, padding=(24, 0, 24, 8))
         in_place_controls.pack(fill="x")
@@ -112,23 +121,6 @@ class RoutingMixin:
         self.in_place_running = False
         self.in_place_model = None
         self.load_in_place_model()
-
-        reference_controls = ttk.Frame(self.route_tab, padding=(24, 0, 24, 6))
-        reference_controls.pack(fill="x")
-        self.bnc_reference_button = ttk.Button(reference_controls, text="Set BNC dBm reference",
-                                                command=self.start_bnc_reference)
-        self.bnc_reference_button.pack(side="left", padx=(14, 0))
-        pair = self.saved_bnc_reference_ports()
-        self.bnc_input_var = tk.StringVar(value=str(pair["input"]))
-        self.bnc_output_var = tk.StringVar(value=str(pair["output"]))
-        ttk.Label(reference_controls, text="from input").pack(side="left", padx=(10, 4))
-        ttk.Combobox(reference_controls, textvariable=self.bnc_input_var, values=tuple("123456"),
-                     state="readonly", width=3).pack(side="left")
-        ttk.Label(reference_controls, text="at output").pack(side="left", padx=(8, 4))
-        ttk.Combobox(reference_controls, textvariable=self.bnc_output_var, values=tuple("123456"),
-                     state="readonly", width=3).pack(side="left")
-        for variable in (self.bnc_input_var, self.bnc_output_var):
-            variable.trace_add("write", lambda *_: self.remember_bnc_reference_ports())
 
         detector_controls = ttk.Frame(self.route_tab, padding=(24, 0, 24, 8))
         detector_controls.pack(fill="x")
@@ -567,24 +559,15 @@ class RoutingMixin:
                               close_osa, claim, switch)
 
     def meter_optimizer_setup(self):
-        """The DSO-X through the HP BNC output; the Newport lights the inputs one at a time."""
+        """Read optical power directly over HP GPIB; light Newport inputs one at a time."""
         if not self.controller.connected:
             raise RuntimeError("Connect the voltage board first (Hardware)")
-        if not self.power_meter.connected or self.hp_meter_session is None:
-            raise RuntimeError("Connect both the DSO-X and the HP 8152A first")
+        if self.hp_meter_session is None:
+            raise RuntimeError("Connect the HP 8152A first")
         if self.hp_meter_busy:
             raise RuntimeError("Stop the HP meter stream or test first")
-        if self.bnc_reference is None:
-            raise ValueError("Set the BNC dBm reference first")
-        hp, options = self.hp_meter_session, self.hp_meter_session_options
-        channel = 1 if options["channel"] == "A" else 2
-        reference = self.bnc_reference
-        if (reference.resource, reference.channel) != (options["resource"], channel):
-            raise ValueError("Set a new BNC dBm reference for this HP channel")
-        try:
-            low_adc, high_adc = float(self.hp_bnc_low_adc_var.get()), float(self.hp_bnc_high_adc_var.get())
-        except ValueError:
-            low_adc, high_adc = 0.05, 0.8
+        hp, options = self.hp_meter_session, dict(self.hp_meter_session_options)
+        autorange_options = {**options, "range": "Auto"}
         use_lasers = self.newport_controller.connected and not self.newport_panel.busy
         sources = [self.source] if self.source is not None else list(range(self.network.size))
         if len(sources) > 1 and not use_lasers:
@@ -607,11 +590,15 @@ class RoutingMixin:
             self.after(0, self.show_reference_laser)
 
         def open_meter():
-            if use_lasers:
-                self.laser_bank.begin()
-            reader = ArduinoHPRangeSweep(self.power_meter, hp, channel, low_adc=low_adc, high_adc=high_adc,
-                                         bnc_reference=reference)
-            return (reader.read, light if use_lasers else None,
+            self.configure_hp_meter(hp, autorange_options)
+            try:
+                if use_lasers:
+                    self.laser_bank.begin()
+            except BaseException:
+                self.configure_hp_meter(hp, options)
+                raise
+            read = lambda: dbm_to_mw(hp.read_dbm_or_none())
+            return (read, light if use_lasers else None,
                     None if switch is None else (lambda output: switch.select_output(output + 1)))
 
         def close_meter():
@@ -640,7 +627,8 @@ class RoutingMixin:
                 self.newport_panel.render()
 
         return OptimizerSetup(sources, OBJECTIVE_LEAK if switch is not None else OBJECTIVE_THROUGH,
-                              "with the power meter" + (", inputs lit one at a time" if use_lasers else ""),
+                              "with the HP 8152A over GPIB" +
+                              (", inputs lit one at a time" if use_lasers else ""),
                               open_meter, close_meter, claim, switch, fixed_output)
 
     def run_voltage_optimizer(self, plan, setup):
@@ -1058,10 +1046,57 @@ class RoutingMixin:
         if voltage is not None:
             self.update_hardware_status(f"{name} {'0 V (unbiased)' if state == 'zero' else state}: {voltage:.2f} V")
 
-    def reset(self):
-        self.network.states = dict.fromkeys(self.network.switches, True)
-        self.apply_calibration()
+    def set_all_switches(self, state):
+        """Drive every MZI to 0 V, cross, or bar in one validated board write."""
+        if state not in ("zero", "cross", "bar"):
+            raise ValueError(f"Unknown all-switch state: {state}")
+        if hasattr(self, "measurement_busy") and self.measurement_busy():
+            messagebox.showerror("Switch command unavailable", "Wait for the current measurement to finish.",
+                                 parent=self)
+            return
+        if hasattr(self, "clear_permutation_preview"):
+            self.clear_permutation_preview()
+        names = tuple(self.network.switches)
+        crossed = state != "bar"
+        try:
+            model = (self.active_in_place_model() if state != "zero" and
+                     hasattr(self, "active_in_place_model") else None)
+            if state == "zero":
+                voltages = dict.fromkeys(names, 0.0)
+            elif model is not None:
+                target_states = dict.fromkeys(names, crossed)
+                voltages = model.predict_voltages(self.heater_circuit(), target_states)
+            else:
+                calibration_state = "cross" if crossed else "straight"
+                voltages = {}
+                missing = []
+                for name in names:
+                    voltage = self.controller.settings["calibration"][name][calibration_state]
+                    if voltage is None and crossed:
+                        voltage = 0.0
+                    elif voltage is None:
+                        missing.append(name)
+                    voltages[name] = voltage
+                if missing:
+                    raise ValueError("No saved bar calibration for " + ", ".join(missing))
+            self.controller.drive_unpaced(voltages)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            messagebox.showerror("Switch command failed", str(error), parent=self)
+            return
+        self.network.states = dict.fromkeys(names, crossed)
+        if state == "zero":
+            self.zero_volt_switches = set(names)
+        else:
+            self.zero_volt_switches.clear()
+        for name, voltage in voltages.items():
+            if name in self.voltage_vars:
+                self.voltage_vars[name].set(f"{voltage:.2f}")
         self.refresh(keep_selection=True)
+        self.update_hardware_status(f"All {len(names)} switches set to {'0 V' if state == 'zero' else state}")
+
+    def reset(self):
+        """Compatibility alias for the former Reset switches command."""
+        self.set_all_switches("cross")
 
     def randomize(self):
         for name in self.network.states:

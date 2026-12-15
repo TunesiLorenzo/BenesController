@@ -1,7 +1,8 @@
-"""Square-wave heater toggling with a continuous Arduino capture.
+"""Heater waveforms with a timed detector capture.
 
-Toggles aggressor switches between two voltages while the raw A0 stream
-runs, then averages the optical response around every edge. A response
+Toggles aggressor switches between two voltages while the detector (Arduino
+A0 stream, or DSO-X captures in short blocks; see ``timed_capture``)
+records, then averages the optical response around every edge. A response
 with the victim heater's own time constant points to the shared stage
 ground; a delayed, slower one points to thermal crosstalk.
 
@@ -24,8 +25,13 @@ import math
 from pathlib import Path
 import random
 
+from benes.measurements.timed_capture import capture_schedule
+
 DEFAULT_NOTCH_HZ = (41.75, 83.5, 167.0)
 DEFAULT_NOTCH_WIDTH_HZ = 1.0
+RAMP_MIN_STEP_S = 0.002
+RAMP_TARGET_STEP_V = 0.05
+MAX_RAMP_COMMANDS = 100000
 
 
 def plan_levels(names, low, high, calibration):
@@ -92,8 +98,8 @@ def run_toggle_transient(meter, controller, lows, highs, half_period_s, cycles,
     averaging window (one half-period) never reaches the next edge. Their
     previous voltages are restored afterwards, also on error.
     """
-    if not math.isfinite(half_period_s) or not 0.002 <= half_period_s <= 5:
-        raise ValueError("Half-period must be between 2 ms and 5 s")
+    if not math.isfinite(half_period_s) or not 0.002 <= half_period_s <= 10:
+        raise ValueError("Half-period must be between 2 ms and 10 s")
     cycles = int(cycles)
     if not 1 <= cycles <= 10000:
         raise ValueError("Cycles must be between 1 and 10000")
@@ -109,8 +115,11 @@ def run_toggle_transient(meter, controller, lows, highs, half_period_s, cycles,
               for step, start in enumerate(starts)]
     try:
         controller.drive_unpaced(lows)
-        capture = meter.capture_with_events(elapsed, events,
-                                            stop=stop, progress=progress)
+        # Blocks of whole low->high->low cycles; each later block starts
+        # 2*pre before its first edge so no edge window spans two captures.
+        capture = capture_schedule(meter, elapsed, events, lead_s=max(2 * pre_s, 0.01),
+                                   initial=lambda: controller.drive_unpaced(lows), group=2,
+                                   stop=stop, progress=progress)
     finally:
         restore_error = None
         for name, voltage in previous.items():
@@ -122,7 +131,11 @@ def run_toggle_transient(meter, controller, lows, highs, half_period_s, cycles,
             raise RuntimeError(f"Could not restore the toggled switches: {restore_error}")
     period = capture["sample_period_s"]
     if not period:
-        raise RuntimeError("The Arduino returned no samples")
+        raise RuntimeError("The detector returned no timed samples")
+    if period > half_period_s / 10:
+        raise RuntimeError(
+            f"The detector trace is too sparse ({period * 1000:.3g} ms/sample for a "
+            f"{half_period_s * 1000:g} ms half-period); reduce cycles or the half-period")
     pre = max(1, round(min(pre_s, half_period_s / 2) / period))
     post = max(2, int(half_period_s / period) - 1)
     edges = [index for index, _ in capture["events"]]
@@ -138,6 +151,91 @@ def run_toggle_transient(meter, controller, lows, highs, half_period_s, cycles,
         "time_ms": [(offset - pre) * period * 1000 for offset in range(pre + post)],
         "rising": {"mean": rising_mean, "std": rising_std, "count": rising_count},
         "falling": {"mean": falling_mean, "std": falling_std, "count": falling_count},
+    }
+
+
+def triangle_ramp_parameters(low, high, ms_per_v, half_period_s=None):
+    """Return ramp duration and steps; the rest of each half-period holds its endpoint."""
+    low, high, ms_per_v = float(low), float(high), float(ms_per_v)
+    if not all(map(math.isfinite, (low, high, ms_per_v))) or ms_per_v <= 0:
+        raise ValueError("Ramp time per 1 V must be a positive, finite number of ms")
+    if high - low < 0.02:
+        raise ValueError("Triangle High must exceed Low by at least 0.02 V")
+    ramp_s = (high - low) * ms_per_v / 1000
+    if not 0.01 <= ramp_s <= 10:
+        raise ValueError("Triangle rise/fall time must be between 10 ms and 10 s")
+    if half_period_s is not None:
+        half_period_s = float(half_period_s)
+        if not math.isfinite(half_period_s) or not 0.002 <= half_period_s <= 10:
+            raise ValueError("Half-period must be between 2 ms and 10 s")
+        if ramp_s > half_period_s + 1e-12:
+            raise ValueError(f"Ramp needs {ramp_s * 1000:g} ms, but half-period is "
+                             f"{half_period_s * 1000:g} ms; increase Half-period or speed up Ramp")
+    voltage_steps = math.ceil((high - low) / RAMP_TARGET_STEP_V)
+    timed_steps = max(2, math.floor(ramp_s / RAMP_MIN_STEP_S))
+    return ramp_s, max(2, min(voltage_steps, timed_steps))
+
+
+def run_triangle_transient(meter, controller, low, high, ms_per_v, half_period_s, cycles,
+                           name, pre_s=0.005, stop=None, progress=None):
+    """Ramp one aggressor, then sample each endpoint through its full half-period."""
+    ramp_s, steps = triangle_ramp_parameters(low, high, ms_per_v, half_period_s)
+    cycles = int(cycles)
+    if not 1 <= cycles <= 10000:
+        raise ValueError("Cycles must be between 1 and 10000")
+    if 2 * cycles * steps > MAX_RAMP_COMMANDS:
+        raise ValueError("Too many ramp commands; reduce Cycles or increase ramp speed")
+    previous = controller.applied_voltages.get(name, controller.settings["voltage"][name])
+    drive = lambda voltage: controller.drive_unpaced({name: voltage})
+    events, planned = [], []
+    for cycle in range(cycles):
+        rise_start = (2 * cycle + 1) * half_period_s
+        for direction, start in ((1, rise_start), (-1, rise_start + half_period_s)):
+            initial = low if direction == 1 else high
+            events.append((start, lambda: None))  # mark the ramp start without an extra serial write
+            planned.append((start, initial, False))
+            for step in range(1, steps + 1):
+                voltage = round(initial + direction * (high - low) * step / steps, 2)
+                when = start + ramp_s * step / steps
+                events.append((when, lambda value=voltage: drive(value)))
+                planned.append((when, voltage, True))
+    elapsed = (2 * cycles + 1) * half_period_s
+    try:
+        drive(low)
+        capture = capture_schedule(meter, elapsed, events, lead_s=max(2 * pre_s, 0.01),
+                                   initial=lambda: drive(low), group=2 * (steps + 1),
+                                   stop=stop, progress=progress)
+    finally:
+        controller.drive_voltage(name, previous)
+    period = capture["sample_period_s"]
+    if not period:
+        raise RuntimeError("The detector returned no timed samples")
+    if period > ramp_s / 10:
+        raise RuntimeError(
+            f"The detector trace is too sparse ({period * 1000:.3g} ms/sample for a "
+            f"{ramp_s * 1000:g} ms ramp); slow the ramp or reduce cycles")
+    pre = max(1, round(min(pre_s, half_period_s / 2) / period))
+    post = max(2, int(half_period_s / period) - 1)
+    marks = capture["events"]
+    starts = [mark for index, mark in enumerate(marks) if index % (steps + 1) == 0]
+    rise_mean, rise_std, rise_count = edge_average(capture["values"],
+                                                   [index for index, _ in starts[0::2]], pre, post)
+    fall_mean, fall_std, fall_count = edge_average(capture["values"],
+                                                   [index for index, _ in starts[1::2]], pre, post)
+    return {
+        **capture,
+        "events": starts,
+        "ramp_commands": [(when, fired, voltage) for (when, voltage, command), (_, fired)
+                          in zip(planned, marks) if command],
+        "lows": {name: low}, "highs": {name: high},
+        "half_period_s": half_period_s, "cycles": cycles,
+        "waveform": "triangle", "ramp_ms_per_v": ms_per_v,
+        "ramp_duration_s": ramp_s, "ramp_steps": steps,
+        "jitter_s": 0.0, "seed": None, "completed_edges": len(starts),
+        "pre": pre,
+        "time_ms": [(offset - pre) * period * 1000 for offset in range(pre + post)],
+        "rising": {"mean": rise_mean, "std": rise_std, "count": rise_count},
+        "falling": {"mean": fall_mean, "std": fall_std, "count": fall_count},
     }
 
 
@@ -277,7 +375,7 @@ def decompose(result):
 
 
 def summarize(result) -> dict:
-    """Settled step (last quarter of the window) and the largest symmetric excursion."""
+    """Optical change near the end of each half-period and the largest symmetric excursion."""
     parts = decompose(result)
     anti, sym = parts["anti"], parts["sym"]
     if not anti:
@@ -308,6 +406,7 @@ def draw_toggle(axes, result, markers=None, title=None, colors=None):
     for axis in axes:
         axis.clear()
     parts = decompose(result)
+    unit = result.get("signal_unit", "ADC")
     for key, color, label in (("rising", colors["rise"], "low→high"), ("falling", colors["fall"], "high→low")):
         count = result[key]["count"]
         if not parts[key]:
@@ -330,11 +429,14 @@ def draw_toggle(axes, result, markers=None, title=None, colors=None):
                 axis.axvline(position, color=color, linewidth=1.0, linestyle=":")
                 axis.text(position, 1.0, f" {text}", transform=axis.get_xaxis_transform(),
                           rotation=90, va="top", ha="right", fontsize=7, color=color)
-        axis.set_xlabel("Time from PC write [ms]")
+        axis.set_xlabel("Time from ramp start [ms]" if result.get("waveform") == "triangle"
+                        else "Time from PC write [ms]")
         axis.grid(True, alpha=0.4)
         axis.legend(fontsize=7)
-    edges.set(ylabel="Δ ADC from pre-edge level", title="Averaged edges (±1 s.e.)")
-    split.set(ylabel="Δ ADC", title="Toggle response vs non-flipping part")
+    triangle = result.get("waveform") == "triangle"
+    edges.set(ylabel=f"Δ {unit} from pre-{'ramp' if triangle else 'edge'} level",
+              title=f"Averaged {'ramps' if triangle else 'edges'} (±1 s.e.)")
+    split.set(ylabel=f"Δ {unit}", title="Toggle response vs non-flipping part")
     period_ms = result["sample_period_s"] * 1000
     shown = min(len(result["values"]), max(1, int(result["half_period_s"] * 9 / result["sample_period_s"])))
     trace.plot([index * period_ms for index in range(shown)], result["values"][:shown],
@@ -344,7 +446,7 @@ def draw_toggle(axes, result, markers=None, title=None, colors=None):
             break
         trace.axvline(index * period_ms, color=colors["fall"] if number % 2 else colors["self"],
                       linewidth=0.8, linestyle="--")
-    trace.set(xlabel="Time [ms]", ylabel="A0 [ADC]", title="Raw trace, first periods")
+    trace.set(xlabel="Time [ms]", ylabel=f"Detector signal [{unit}]", title="Raw trace, first periods")
     trace.grid(True, alpha=0.4)
     if title:
         edges.figure.suptitle(title, fontsize=10)
@@ -363,8 +465,8 @@ def export_figure(result, path, markers=None, title=None) -> Path:
     return Path(path)
 
 
-def write_scan_summary(folder, rows, markers=None, notch=None) -> None:
-    """Summary CSV plus a bar chart of each aggressor's toggle step and non-flipping peak."""
+def write_scan_summary(folder, rows, markers=None, notch=None, signal_unit="ADC", waveform="square") -> None:
+    """Summary CSV plus a bar chart of each aggressor's optical change and non-flipping peak."""
     folder = Path(folder)
     fields = ("aggressor", "low_v", "high_v", "anti_step_adc", "anti_step_se_adc", "sym_peak_adc", "sym_peak_ms",
               "rising_edges", "falling_edges", "jump_flags", "folder", "error")
@@ -385,12 +487,14 @@ def write_scan_summary(folder, rows, markers=None, notch=None) -> None:
     positions = range(len(measured))
     axis.bar([p - 0.2 for p in positions], [row["anti_step_adc"] for row in measured], width=0.4,
              yerr=[row["anti_step_se_adc"] or 0 for row in measured], color="#2bb39a",
-             label="settled toggle step (rise − fall)/2")
+             label=("end-of-ramp optical change (rise − fall)/2" if waveform == "triangle"
+                    else "settled toggle step (rise − fall)/2"))
     axis.bar([p + 0.2 for p in positions], [row["sym_peak_adc"] for row in measured], width=0.4,
              color="#ff9f6b", label="largest non-flipping excursion")
     axis.set_xticks(list(positions), [row["aggressor"] for row in measured])
     axis.axhline(0, color="#888", linewidth=0.6)
-    axis.set(xlabel="Aggressor switch", ylabel="Δ ADC", title="Aggressor toggle scan")
+    axis.set(xlabel="Aggressor switch", ylabel=f"Δ {signal_unit}",
+             title="Aggressor triangular scan" if waveform == "triangle" else "Aggressor toggle scan")
     axis.grid(True, axis="y", alpha=0.4)
     axis.legend(fontsize=8)
     figure.tight_layout()
@@ -456,6 +560,13 @@ def write_scan_overlay(folder, markers=None, smooth_ms=0.2, zoom_ms=20.0, notch=
     runs = scan_runs(folder)
     if not runs:
         return None
+    try:
+        run_settings = json.loads((runs[0][1].parent / "settings.json").read_text(encoding="utf-8"))
+        signal_unit = run_settings.get("signal_unit", "ADC")
+        triangle = run_settings.get("waveform") == "triangle"
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        signal_unit = "ADC"
+        triangle = False
     from matplotlib import colormaps
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -484,8 +595,9 @@ def write_scan_overlay(folder, markers=None, smooth_ms=0.2, zoom_ms=20.0, notch=
         zoom.plot([times[i] for i in cut], _smooth([anti[i] for i in cut], width), color=color, linewidth=1.1)
         sym_axis.plot(times, _smooth(sym, width), color=color, linewidth=1.1)
         lines.append(line)
-    for axis, title in ((full, "Toggle response (rise − fall)/2"),
-                        (zoom, f"Toggle response, first {zoom_ms:g} ms"),
+    response = "Ramp response" if triangle else "Toggle response"
+    for axis, title in ((full, f"{response} (rise − fall)/2"),
+                        (zoom, f"{response}, first {zoom_ms:g} ms"),
                         (sym_axis, "Non-flipping part (rise + fall)/2")):
         axis.axvline(0, color="#888", linewidth=0.8, linestyle="--")
         axis.axhline(0, color="#888", linewidth=0.5)
@@ -499,7 +611,8 @@ def write_scan_overlay(folder, markers=None, smooth_ms=0.2, zoom_ms=20.0, notch=
                 axis.axvline(position, color=color, linewidth=1.0, linestyle=":")
                 axis.text(position, 1.0, f" {text}", transform=axis.get_xaxis_transform(),
                           rotation=90, va="top", ha="right", fontsize=7, color=color)
-        axis.set(xlabel="Time from PC write [ms]", ylabel="Δ ADC", title=title)
+        axis.set(xlabel="Time from ramp start [ms]" if triangle else "Time from PC write [ms]",
+                 ylabel=f"Δ {signal_unit}", title=title)
         axis.grid(True, alpha=0.4)
     zoom.set_xlim(right=zoom_ms)
     figure.legend(handles=lines, title="Aggressor", loc="center left", bbox_to_anchor=(0.87, 0.5),
@@ -537,7 +650,7 @@ def save_toggle_transient(result, folder: Path, context=None) -> Path:
     jumps = set(result["jump_indices"])
     with open(folder / "trace.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(("index", "time_ms", "adc", "jump"))
+        writer.writerow(("index", "time_ms", "signal_value", "jump"))
         for index, value in enumerate(result["values"]):
             writer.writerow((index, f"{index * period * 1000:.4f}", value, int(index in jumps)))
     with open(folder / "edges.csv", "w", newline="", encoding="utf-8") as handle:
@@ -558,13 +671,25 @@ def save_toggle_transient(result, folder: Path, context=None) -> Path:
                           if row < len(edge["mean"]) else ["", ""])
             cells += [f"{parts[key][row]:.4f}" if row < len(parts[key]) else "" for key in ("anti", "sym")]
             writer.writerow(cells)
+    if "ramp_commands" in result:
+        with open(folder / "voltage_ramp.csv", "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(("planned_time_s", "actual_pc_time_s", "voltage_v"))
+            writer.writerows(result["ramp_commands"])
     settings = {key: result[key] for key in ("lows", "highs", "half_period_s", "cycles", "completed_edges",
                                              "sample_period_s", "elapsed_s", "skipped_bytes")}
-    settings.update(jitter_s=result.get("jitter_s", 0.0), seed=result.get("seed"))
+    settings.update(jitter_s=result.get("jitter_s", 0.0), seed=result.get("seed"),
+                    captures=result.get("captures", 1), block_starts=result.get("block_starts", [0]),
+                    signal_unit=result.get("signal_unit", "ADC"), detector=result.get("detector"),
+                    waveform=result.get("waveform", "square"), ramp_ms_per_v=result.get("ramp_ms_per_v"),
+                    ramp_duration_s=result.get("ramp_duration_s"), ramp_steps=result.get("ramp_steps"))
     settings.update(samples=len(result["values"]), jump_flags=len(result["jump_indices"]),
                     rising_edges=result["rising"]["count"], falling_edges=result["falling"]["count"],
                     summary=summarize(result),
-                    note="t = 0 is the PC serial write; USB and board latency delay the real edge.",
+                    note=("t = 0 marks the planned start of each ramp; voltage commands follow at "
+                          "timed intervals. Their actual PC write times are in voltage_ramp.csv."
+                          if result.get("waveform") == "triangle" else
+                          "t = 0 is the PC serial write; USB and board latency delay the real edge."),
                     **(context or {}))
     (folder / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     return folder

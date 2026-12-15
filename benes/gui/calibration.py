@@ -32,6 +32,7 @@ from benes.measurements.mzi_characterization import (OSALineDetector, PowerMeter
 from benes.measurements.mzi_probing import plan_calibration
 from benes.measurements.power_route_check import (plan_route_checks, run_power_route_check,
                                                    save_power_route_check)
+from benes.measurements.pad_contact import run_pad_contact_test, save_pad_contact_test
 from benes.measurements.calibration_compare import AGREE_RAD, compare_runs, load_run, table_rows, write_comparison
 from benes.measurements.recalibrate import recalibrate
 from benes.measurements.wdm_comb import INPUTS
@@ -141,6 +142,27 @@ class CalibrationMixin:
                                              command=self.compare_saved_calibrations)
         self.cal_compare_button.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
+        contact = ttk.LabelFrame(controls, text="Electrical pad contact", padding=10)
+        contact.pack(fill="x", pady=(12, 0))
+        self.pad_contact_use_bar_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(contact, text="Use each saved bar voltage", variable=self.pad_contact_use_bar_var).grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        self.pad_contact_voltage_var = tk.StringVar(value="2.0")
+        ttk.Label(contact, text="Fallback test [V]").grid(row=1, column=0, sticky="w", pady=(5, 0))
+        ttk.Entry(contact, textvariable=self.pad_contact_voltage_var, width=9).grid(
+            row=1, column=1, sticky="w", padx=(10, 0), pady=(5, 0))
+        self.pad_contact_margin_var = tk.StringVar(value="1.0")
+        ttk.Label(contact, text="Minimum change [dB]").grid(row=2, column=0, sticky="w", pady=(3, 0))
+        ttk.Entry(contact, textvariable=self.pad_contact_margin_var, width=9).grid(
+            row=2, column=1, sticky="w", padx=(10, 0), pady=(3, 0))
+        self.pad_contact_button = ttk.Button(contact, text="Test all electrical pads",
+                                             command=self.start_pad_contact_test)
+        self.pad_contact_button.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(contact, foreground="#9baec6", wraplength=320, text=(
+            "For each MZI: 0 V → half → full → 0 V on its own optical probe. A flat response is suspect. "
+            "This does not change saved calibration; all MZIs finish at 0 V."
+        )).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         checks = ttk.LabelFrame(controls, text="State checks", padding=10)
         checks.pack(fill="x", pady=(12, 0))
         ttk.Label(checks, text="OSA · all lasers on", foreground="#9baec6").pack(anchor="w")
@@ -188,18 +210,20 @@ class CalibrationMixin:
 
         views = ttk.Notebook(results)
         views.pack(fill="both", expand=True)
-        table_page, matrix_page, overlay_page, sweep_page, power_route_page = (
-            ttk.Frame(views) for _ in range(5))
+        table_page, matrix_page, overlay_page, sweep_page, power_route_page, pad_contact_page = (
+            ttk.Frame(views) for _ in range(6))
         views.add(table_page, text="MZIs")
         views.add(sweep_page, text="Sweeps")
         views.add(matrix_page, text="Output matrix")
         views.add(overlay_page, text="OSA overlay")
         views.add(power_route_page, text="Power routes")
+        views.add(pad_contact_page, text="Pad contacts")
         self.cal_views = views
         self.cal_matrix_page = matrix_page
         self.cal_overlay_page = overlay_page
         self.cal_sweep_page = sweep_page
         self.cal_power_route_page = power_route_page
+        self.pad_contact_page = pad_contact_page
         style = ttk.Style(self)
         style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT, rowheight=24)
         style.configure("Treeview.Heading", background="#263650", foreground=TEXT, font=("Segoe UI", 9, "bold"))
@@ -262,6 +286,25 @@ class CalibrationMixin:
         self.cal_power_route_suspects = set()
         self.cal_power_route_plan = ()
 
+        self.pad_contact_summary = tk.StringVar(value="Run the electrical pad test to check all mapped heaters.")
+        ttk.Label(pad_contact_page, textvariable=self.pad_contact_summary,
+                  wraplength=850).pack(anchor="w", pady=(4, 8))
+        contact_columns = ("mzi", "pin", "probe", "test_v", "zero_start", "half", "full",
+                           "zero_end", "change", "verdict")
+        self.pad_contact_table = ttk.Treeview(pad_contact_page, columns=contact_columns,
+                                              show="headings", height=12)
+        contact_headings = {"mzi": "MZI", "pin": "Pin", "probe": "Optical probe",
+                            "test_v": "Test [V]", "zero_start": "0 V start [dBm]",
+                            "half": "Half [dBm]", "full": "Full [dBm]",
+                            "zero_end": "0 V end [dBm]", "change": "Change [dB]",
+                            "verdict": "Contact"}
+        for column in contact_columns:
+            self.pad_contact_table.heading(column, text=contact_headings[column])
+            self.pad_contact_table.column(column, width=220 if column == "probe" else 90, anchor="center")
+        self.pad_contact_table.tag_configure("pass", foreground=ACCENT)
+        self.pad_contact_table.tag_configure("suspect", foreground="#ff6b6b")
+        self.pad_contact_table.pack(fill="both", expand=True)
+
         self.cal_overlay_plots = ttk.Notebook(overlay_page)
         self.cal_overlay_plots.pack(fill="both", expand=True)
         self.cal_overlay_items = {}
@@ -314,7 +357,7 @@ class CalibrationMixin:
                   foreground="#9baec6").grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Label(meter, text="Meter").grid(row=0, column=0, sticky="w")
         ttk.Combobox(meter, textvariable=self.detection_meter_var,
-                     values=(METER_HP, METER_ARDUINO_HP),
+                     values=(METER_HP,),
                      state="readonly", width=20).grid(row=0, column=1, sticky="w", padx=(10, 0))
         ttk.Label(meter, text="Meter on").grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Combobox(meter, textvariable=self.detection_position_var,
@@ -333,19 +376,11 @@ class CalibrationMixin:
         ttk.Label(meter, text="Laser settle [s]").grid(row=4, column=0, sticky="w", pady=(6, 0))
         ttk.Entry(meter, textvariable=self.laser_settle_var, width=8).grid(row=4, column=1, sticky="w",
                                                                          padx=(10, 0), pady=(6, 0))
-        limits = ttk.Frame(meter)
-        limits.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        ttk.Label(limits, text="HP BNC low mean [V]").pack(side="left")
-        ttk.Entry(limits, textvariable=self.hp_bnc_low_adc_var, width=6).pack(side="left", padx=(6, 14))
-        ttk.Label(limits, text="high mean [V]").pack(side="left")
-        ttk.Entry(limits, textvariable=self.hp_bnc_high_adc_var, width=6).pack(side="left", padx=(6, 0))
         ttk.Label(meter, foreground="#9baec6", wraplength=320, text=(
             "Connect the Newport controller in its tab; the TECs must be on. Each probe lights its input "
-            "only, and the lasers return to their previous states afterwards. DSO-X + HP BNC measures "
-            "the analog output on the selected scope channel. If its mean voltage is outside the limits, "
-            "the heater is held while GPIB changes the fixed HP range, waits for settling, and the DSO-X "
-            "measures that voltage again. HP settings are in Thermal crosstalk; DSO-X settings are in Hardware.")).grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            "only, and the lasers return to their previous states afterwards. Optical power is read "
+            "directly from the HP 8152A over GPIB with autoranging; no BNC reference is needed.")).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
         def show_meter(*_):
             if self.detection_method_var.get() == DETECT_POWER_METER:
                 meter.grid()
@@ -897,6 +932,179 @@ class CalibrationMixin:
             self.hp_meter_busy = "measurement" if claim else None
             self.refresh_hp_connection_buttons()
 
+    def start_pad_contact_test(self):
+        """Quickly verify every mapped heater through its own optical probe."""
+        try:
+            if self.mzi_calibration_running:
+                raise RuntimeError("Wait for the current calibration or check to finish")
+            setup = self.detection_setup()
+            settle_ms = float(self.cal_fields["Settle [ms]"].get())
+            minimum_change_db = float(self.pad_contact_margin_var.get())
+            fallback_v = float(self.pad_contact_voltage_var.get())
+            if not math.isfinite(settle_ms) or not 0 <= settle_ms <= 10000:
+                raise ValueError("Settling time must be between 0 and 10000 ms")
+            if not math.isfinite(minimum_change_db) or not 0 < minimum_change_db <= 60:
+                raise ValueError("Minimum optical change must be between 0 and 60 dB")
+            if not math.isfinite(fallback_v) or fallback_v == 0 or not -10 <= fallback_v <= 10:
+                raise ValueError("Fallback test voltage must be nonzero and between -10 and +10 V")
+            plan = plan_calibration(self.network, inputs=setup["inputs"], outputs=setup["outputs"],
+                                    known=self.calibrated_switches())
+            if plan.unreachable:
+                detail = "; ".join(f"{name}: {reason}" for name, reason in plan.unreachable.items())
+                raise ValueError("Every MZI must have an optical probe. " + detail)
+            calibration = self.controller.settings["calibration"]
+            use_bar = self.pad_contact_use_bar_var.get()
+            test_voltages = {
+                probe.name: (calibration[probe.name]["straight"]
+                             if use_bar and calibration[probe.name]["straight"] is not None else fallback_v)
+                for probe in plan.steps
+            }
+            for name, voltage in test_voltages.items():
+                self.confirm_voltage_sweep([0.0, voltage / 2, voltage], names=[name])
+        except (OSError, RuntimeError, ValueError, tk.TclError) as error:
+            messagebox.showerror("Pad-contact test unavailable", str(error), parent=self)
+            return
+
+        settle_s = settle_ms / 1000
+        dataset_text = self.dataset_folder_var.get().strip()
+        dataset_root = Path(dataset_text) if dataset_text and (Path(dataset_text) / "benes_dataset.json").is_file() else None
+        context = {
+            "kind": "pad_contact", **setup["context"],
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "comment": self.cal_comment_var.get().strip(),
+            "settle_s": settle_s, "minimum_change_db": minimum_change_db,
+            "pattern": "0 V, half test voltage, full test voltage, 0 V",
+            "test_voltage_v": test_voltages,
+            "used_saved_bar_voltage": use_bar,
+            "switch_pins": dict(self.controller.settings["mapping"]),
+        }
+        self.pad_contact_table.delete(*self.pad_contact_table.get_children())
+        self.pad_contact_summary.set(f"Testing {len(plan.steps)} pads; a flat optical response is suspect...")
+        self.cal_views.select(self.pad_contact_page)
+        self.mzi_calibration_running = True
+        self.calibration_stop_event = stop_event = threading.Event()
+        self.cal_mzi_total = len(plan.steps)
+        self.cal_mzi_finished = 0
+        self.cal_sweep_total = 4
+        self.cal_reference_lines = setup["osa"] is not None
+        self.cal_unit = setup["unit"]
+        self.begin_activity("calibration", f"Testing {len(plan.steps)} electrical pads...",
+                            len(plan.steps) * 4 + 1)
+        self.cal_mzi_progress.configure(maximum=len(plan.steps), value=0)
+        self.cal_mzi_progress_var.set(f"Pads completed: 0/{len(plan.steps)}")
+        self.cal_sweep_progress.configure(maximum=4, value=0)
+        self.cal_sweep_progress_var.set("Pad readings completed: 0/4")
+        self.remember_bench("calibration")
+        self.set_calibration_controls(True)
+        self.claim_detection(setup, True)
+        self.cal_status_var.set("Testing electrical pad contact...")
+        results = {}
+
+        def on_step(probe, index, total):
+            self.after(0, lambda: self.pad_contact_step_started(probe, index, total))
+
+        def on_point(name, index, total, point):
+            self.after(0, lambda: self.pad_contact_point(name, index, total, point))
+
+        def on_result(result, index, total):
+            results[result.name] = result
+            self.after(0, lambda: self.pad_contact_result_read(result, index, total))
+
+        def worker():
+            error = save_error = None
+            stopped = False
+            folder = None
+            detector = close = None
+            osa_lasers_started = False
+            try:
+                if setup["osa"] is not None:
+                    self.light_osa_lasers()
+                    osa_lasers_started = True
+                detector, close = setup["open"]()
+                run_pad_contact_test(
+                    self.controller, detector, self.network, plan.steps, test_voltages,
+                    settle_s, minimum_change_db, on_step, on_point, on_result, stop_event)
+            except CalibrationStopped:
+                stopped = True
+            except Exception as failure:
+                error = str(failure)
+            finally:
+                if close is not None:
+                    try:
+                        close()
+                    except Exception as failure:
+                        error = error or str(failure)
+                if osa_lasers_started:
+                    try:
+                        self.finish_osa_lasers()
+                    except Exception as failure:
+                        error = error or str(failure)
+            if results:
+                try:
+                    folder = create_calibration_folder(app_dir(), "pad_contact", dataset_root)
+                    save_pad_contact_test(folder, {**context, "status": (
+                        "stopped" if stopped else "failed" if error else "complete"), "error": error}, results)
+                except Exception as failure:
+                    save_error = str(failure)
+            self.after(0, lambda: self.finish_pad_contact_test(
+                setup, results, error, stopped, folder, save_error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def pad_contact_step_started(self, probe, index, total):
+        self.cal_sweep_progress.configure(value=0)
+        self.cal_sweep_progress_var.set(f"{probe.name} readings completed: 0/4")
+        self.cal_view.update(probe=probe, reading=probe.output,
+                             states=probe.states(probe.bright_crossed),
+                             lit=None if self.cal_reference_lines else {probe.input})
+        self.cal_view["note"] = f"Pad {probe.name}: {probe.describe()}."
+        self.cal_status_var.set(f"Testing pad {probe.name} ({index}/{total})...")
+        self.draw_calibration_diagram()
+
+    def pad_contact_point(self, name, index, total, point):
+        done = self.cal_mzi_finished * total + index
+        self.update_activity("calibration", done,
+                             detail=f"Pad {name}: reading {index}/{total} at {point.voltage:.2f} V")
+        self.cal_sweep_progress.configure(maximum=total, value=index)
+        self.cal_sweep_progress_var.set(f"{name} readings completed: {index}/{total}")
+        power = mw_to_dbm(point.power)
+        reading = "below detector floor" if power is None else f"{power:.2f} dBm"
+        self.cal_status_var.set(f"{name}: reading {index}/{total} at {point.voltage:.2f} V · {reading}")
+
+    def pad_contact_result_read(self, result, index, total):
+        self.cal_mzi_finished = index
+        self.cal_mzi_progress.configure(value=index)
+        self.cal_mzi_progress_var.set(f"Pads completed: {index}/{total}")
+        fmt = lambda value: "—" if value is None else f"{value:.2f}"
+        powers = [mw_to_dbm(point.power) for point in result.points]
+        change = ("—" if result.change_db is None else "> detector range"
+                  if math.isinf(result.change_db) else f"{result.change_db:.2f}")
+        pin = self.controller.settings["mapping"].get(result.name)
+        values = (result.name, "—" if pin is None else pin, result.probe.describe(),
+                  f"{result.test_voltage:.2f}", *(fmt(value) for value in powers), change,
+                  "PASS" if result.passed else "SUSPECT")
+        self.pad_contact_table.insert("", "end", iid=result.name, values=values,
+                                      tags=(result.verdict,))
+        self.cal_view["note"] = (f"{result.name}: "
+                                 + ("contact response detected" if result.passed else "flat/unknown response"))
+        self.draw_calibration_diagram()
+
+    def finish_pad_contact_test(self, setup, results, error, stopped, folder, save_error):
+        self.claim_detection(setup, False)
+        self.finish_mzi_job(error, stopped, folder, save_error, leaves_zero=True, power_down=True)
+        self.cal_views.select(self.pad_contact_page)
+        passed = sum(result.passed for result in results.values())
+        suspects = [name for name, result in results.items() if not result.passed]
+        location = "" if folder is None else f" Results: {folder}"
+        if error or stopped or save_error:
+            prefix = "Stopped" if stopped else "Test incomplete"
+            self.pad_contact_summary.set(f"{prefix}: {passed}/{len(results)} measured pads passed.{location}")
+        else:
+            detail = "All pads responded." if not suspects else "Suspect: " + ", ".join(suspects) + "."
+            summary = f"{passed}/{len(results)} pads passed. {detail}{location}"
+            self.pad_contact_summary.set(summary)
+            self.cal_status_var.set(summary)
+
     def start_power_route_check(self):
         """Exercise one calibrated path for every input/output pair."""
         try:
@@ -1299,7 +1507,7 @@ class CalibrationMixin:
         state = "disabled" if running else "normal"
         for button in (self.cal_single_button, self.cal_all_button, self.cal_alignment_button,
                        self.cal_routed_button, self.cal_power_route_button, self.cal_reextract_button,
-                       self.cal_compare_button):
+                       self.cal_compare_button, self.pad_contact_button):
             button.configure(state=state)
         self.cal_stop_button.configure(state="normal" if running else "disabled")
         for tab in (self.route_tab, self.hardware_tab, self.heater_dynamics_tab, self.dataset_tab):

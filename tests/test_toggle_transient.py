@@ -9,7 +9,8 @@ from unittest.mock import patch
 from benes.hardware.power_meter import ArduinoPowerMeter
 from benes.hardware.voltage_controller import BenesVoltageController
 from benes.measurements.toggle_transient import (edge_average, plan_levels, run_toggle_transient,
-                                                 save_toggle_transient)
+                                                 run_triangle_transient, save_toggle_transient,
+                                                 triangle_ramp_parameters)
 
 
 class FakeBoard:
@@ -126,7 +127,10 @@ class ToggleTransientTests(unittest.TestCase):
                 return {"values": values, "jump_indices": [], "events": marks,
                         "elapsed_s": total_s, "sample_period_s": total_s / len(values), "skipped_bytes": 0}
 
-        result = run_toggle_transient(Meter(), Controller(), {"S1.1": 0.0}, {"S1.1": 2.0}, 0.01, 3)
+        result = run_toggle_transient(Meter(), Controller(), {"S1.1": 0.0}, {"S1.1": 2.0}, 10.0, 3)
+        self.assertEqual(result["half_period_s"], 10.0)
+        with self.assertRaisesRegex(ValueError, "10 s"):
+            run_toggle_transient(Meter(), Controller(), {"S1.1": 0.0}, {"S1.1": 2.0}, 10.001, 3)
         self.assertEqual(driven[0], {"S1.1": 0.0})
         self.assertEqual(driven[1:7:2], [{"S1.1": 2.0}] * 3)
         self.assertEqual(driven[2:7:2], [{"S1.1": 0.0}] * 3)
@@ -196,7 +200,7 @@ class ToggleTransientTests(unittest.TestCase):
         dataset = self.folder / "Dataset"
         dataset.mkdir()
         (dataset / "benes_dataset.json").write_text("{}", encoding="utf-8")
-        runs, finished = [], []
+        runs, finished, optical = [], [], []
         var = lambda value: SimpleNamespace(get=lambda: value, set=lambda *_: None)
         selected = ("S1.1", "S1.2")
         app = SimpleNamespace(
@@ -204,13 +208,24 @@ class ToggleTransientTests(unittest.TestCase):
             controller=SimpleNamespace(connected=True, applied_voltages={},
                                        settings={"calibration": {name: {"straight": 2.0} for name in selected}}),
             power_meter=SimpleNamespace(connected=True, settings={"stream_format": "raw"}),
+            newport_controller=SimpleNamespace(connected=True),
+            laser_slot_vars={port: var(7 - port) for port in range(1, 7)}, laser_settle_var=var("0"),
+            laser_bank=SimpleNamespace(
+                configure=lambda slots, settle: optical.append(("configure", slots, settle)),
+                begin=lambda: optical.append("lasers_begin"),
+                light_only=lambda source: optical.append(("light_only", source)),
+                finish=lambda: optical.append("lasers_finish")),
             toggle_switch_list=SimpleNamespace(curselection=lambda: (0, 1), get=lambda i: selected[i]),
-            toggle_low_var=var("0"), toggle_high_var=var(""), toggle_half_ms_var=var("20"),
+            toggle_low_var=var("0"), toggle_high_var=var(""), toggle_half_ms_var=var("250"),
+            toggle_ramp_ms_per_v_var=var("100"),
             toggle_cycles_var=var("5"), toggle_output_var=var("Keep current"),
             toggle_latency_ms_var=var("1"), toggle_self_tau_ms_var=var("0.5"), toggle_xt_tau_ms_var=var("1"),
             toggle_jitter_ms_var=var("24"), toggle_notch_var=var(True), toggle_notch_hz_var=var("41.75, 83.5"),
-            osa_output_switch=SimpleNamespace(connected=True, routed_output=4),
-            network=SimpleNamespace(states={"S1.1": True, "S1.2": False}),
+            osa_output_switch=SimpleNamespace(
+                connected=True, routed_output=4,
+                select_output=lambda output: optical.append(("select_output", output))),
+            network=SimpleNamespace(states={"S1.1": True, "S1.2": False},
+                                    mapping=lambda: (0, 1, 2, 3, 4, 5)),
             confirm_voltage_sweep=lambda *args, **kwargs: None,
             dataset_folder_var=var(str(dataset)),
             toggle_start_button=SimpleNamespace(configure=lambda **kw: None),
@@ -222,12 +237,12 @@ class ToggleTransientTests(unittest.TestCase):
         app.toggle_markers_ms = lambda: HeaterDynamicsMixin.toggle_markers_ms(app)
         app.toggle_dataset_root = lambda: HeaterDynamicsMixin.toggle_dataset_root(app)
         app.toggle_notch = lambda: HeaterDynamicsMixin.toggle_notch(app)
-        jitters = []
-
-        def fake_run(meter, controller, lows, highs, half_s, cycles, stop=None, progress=None, jitter_s=0.0):
-            runs.append((dict(lows), dict(highs)))
-            jitters.append(jitter_s)
-            return self.synthetic_result() | {"lows": lows, "highs": highs, "cycles": cycles,
+        def fake_run(meter, controller, low, high, ms_per_v, half_s, cycles, name, stop=None, progress=None):
+            runs.append((name, low, high, ms_per_v, half_s))
+            return self.synthetic_result() | {"lows": {name: low}, "highs": {name: high},
+                                               "cycles": cycles, "waveform": "triangle",
+                                               "half_period_s": half_s, "ramp_duration_s": 0.2,
+                                               "ramp_ms_per_v": ms_per_v,
                                                "completed_edges": 10, "elapsed_s": 0.2, "skipped_bytes": 0}
 
         class Inline:
@@ -237,10 +252,11 @@ class ToggleTransientTests(unittest.TestCase):
             def start(self):
                 self.target()
 
-        with patch("benes.gui.heater_dynamics.run_toggle_transient", fake_run), \
+        with patch("benes.gui.heater_dynamics.run_triangle_transient", fake_run), \
                 patch("benes.gui.heater_dynamics.threading.Thread", Inline):
             HeaterDynamicsMixin.start_toggle_transient(app, scan=True)
-        self.assertEqual(runs, [({"S1.1": 0.0}, {"S1.1": 2.0}), ({"S1.2": 0.0}, {"S1.2": 2.0})])
+        self.assertEqual(runs, [("S1.1", 0.0, 2.0, 100.0, 0.25),
+                                ("S1.2", 0.0, 2.0, 100.0, 0.25)])
         results, rows, folder, error, root = finished[0]
         self.assertIsNone(error)
         self.assertEqual(root, dataset)
@@ -251,11 +267,79 @@ class ToggleTransientTests(unittest.TestCase):
             settings = json.loads((folder / name / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(settings["mode"], "aggressor_scan")
             self.assertEqual(settings["output"], 4)
-            self.assertEqual(settings["jitter_ms"], 24)
+            self.assertEqual(settings["jitter_ms"], 0)
+            self.assertEqual((settings["waveform"], settings["ramp_ms_per_v"]), ("triangle", 100.0))
+            self.assertEqual((settings["half_period_s"], settings["ramp_duration_s"]), (0.25, 0.2))
             self.assertTrue((folder / name / "toggle_edges_notch.png").exists())
-        self.assertEqual(jitters, [0.024, 0.024])
+        self.assertEqual(optical[1:], ["lasers_begin", ("select_output", 4),
+                                       ("light_only", 3), "lasers_finish"])
+        settings = json.loads((folder / "S1_1" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual((settings["input"], settings["output"]), (4, 4))
         for name in ("summary.png", "overlay.png", "overlay_notch.png"):
             self.assertTrue((folder / name).exists(), name)
+
+    def test_triangle_scan_sends_gradual_up_and_down_ramps_and_restores_voltage(self):
+        self.assertAlmostEqual(triangle_ramp_parameters(0, 4, 100)[0], 0.4)
+        self.assertAlmostEqual(triangle_ramp_parameters(0, 4, 10)[0], 0.04)
+        with self.assertRaisesRegex(ValueError, "between 10 ms and 10 s"):
+            triangle_ramp_parameters(0, 4, 1)
+        with self.assertRaisesRegex(ValueError, "increase Half-period"):
+            triangle_ramp_parameters(0, 4, 100, 0.2)
+
+        class Controller:
+            applied_voltages = {"S1.1": 1.25}
+            settings = {"voltage": {"S1.1": 1.25}}
+
+            def __init__(self):
+                self.current = 1.25
+                self.writes = []
+
+            def drive_unpaced(self, levels):
+                self.current = levels["S1.1"]
+                self.writes.append(self.current)
+
+            def drive_voltage(self, name, voltage):
+                self.current = voltage
+                self.writes.append(("restore", name, voltage))
+
+        controller = Controller()
+
+        def capture(total_s, events, stop=None, progress=None):
+            period = 0.0005
+            scheduled = list(events)
+            marks, values = [], []
+            pending = 0
+            for index in range(round(total_s / period) + 1):
+                elapsed = index * period
+                while pending < len(scheduled) and scheduled[pending][0] <= elapsed + 1e-10:
+                    scheduled[pending][1]()
+                    marks.append((index, elapsed))
+                    pending += 1
+                values.append(controller.current)
+            return {"values": values, "events": marks, "jump_indices": [],
+                    "elapsed_s": total_s, "sample_period_s": period, "skipped_bytes": 0}
+
+        result = run_triangle_transient(
+            SimpleNamespace(capture_with_events=capture, max_capture_s=0.6), controller,
+            0, 2, 50, 0.25, 2, "S1.1")
+        ramp = [value for _planned, _actual, value in result["ramp_commands"]]
+        self.assertEqual(result["captures"], 2)
+        self.assertGreaterEqual(result["elapsed_s"], 1.25)
+        self.assertAlmostEqual(result["time_ms"][-1], 249.0, delta=0.5)
+        self.assertAlmostEqual(result["rising"]["mean"][result["pre"] + 300], 2.0)
+        self.assertAlmostEqual(result["falling"]["mean"][result["pre"] + 300], 0.0)
+        self.assertEqual(len(ramp), 160)
+        self.assertEqual(ramp[39], 2.0)
+        self.assertEqual(ramp[79], 0.0)
+        self.assertEqual(ramp[119], 2.0)
+        self.assertEqual(ramp[159], 0.0)
+        self.assertTrue(all(a < b for a, b in zip(ramp[:40], ramp[1:40])))
+        self.assertTrue(all(a > b for a, b in zip(ramp[40:80], ramp[41:80])))
+        self.assertEqual(result["rising"]["count"], 2)
+        self.assertEqual(result["falling"]["count"], 2)
+        self.assertEqual(controller.writes[-1], ("restore", "S1.1", 1.25))
+        folder = save_toggle_transient(result, self.folder / "triangle")
+        self.assertEqual(len((folder / "voltage_ramp.csv").read_text(encoding="utf-8").splitlines()), 161)
 
     def test_jitter_lengthens_levels_reproducibly_and_never_shortens_them(self):
         from benes.measurements.toggle_transient import plan_level_durations
@@ -331,6 +415,15 @@ class ToggleTransientTests(unittest.TestCase):
         with self.assertRaises(OSError):
             run_toggle_transient(meter, controller, {"S1.1": 0.0}, {"S1.1": 2.0}, 0.01, 1, stop=threading.Event())
         self.assertEqual(restored, [("S1.1", 0.5)])
+
+    def test_sparse_scope_trace_is_rejected_instead_of_averaged(self):
+        controller = SimpleNamespace(applied_voltages={}, settings={"voltage": {"S1.1": 0.0}},
+                                     drive_unpaced=lambda levels: None, drive_voltage=lambda *args: None)
+        capture = {"values": [0.0] * 20, "jump_indices": [], "events": [(5, 0.01), (10, 0.02)],
+                   "elapsed_s": 0.03, "sample_period_s": 0.002, "skipped_bytes": 0}
+        meter = SimpleNamespace(capture_with_events=lambda *args, **kwargs: capture)
+        with self.assertRaisesRegex(RuntimeError, "trace is too sparse"):
+            run_toggle_transient(meter, controller, {"S1.1": 0.0}, {"S1.1": 2.0}, 0.01, 1)
 
 
 if __name__ == "__main__":
