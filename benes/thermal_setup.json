@@ -1,0 +1,613 @@
+{
+  "format": "benes.thermal.setup",
+  "version": 1,
+  "gds_path": "BenesLayout.gds",
+  "cell": "TOP",
+  "layers": {
+    "1/0": {
+      "role": "Passive",
+      "material": {
+        "name": "Silicon",
+        "electrical_conductivity": 0.0001,
+        "thermal_conductivity": 130.0,
+        "density": 2329.0,
+        "heat_capacity": 700.0,
+        "thickness_um": 0.22
+      }
+    },
+    "11/0": {
+      "role": "Heater",
+      "material": {
+        "name": "Titanium nitride",
+        "electrical_conductivity": 2000000.0,
+        "thermal_conductivity": 20.0,
+        "density": 5400.0,
+        "heat_capacity": 545.0,
+        "thickness_um": 0.2
+      }
+    },
+    "203/0": {
+      "role": "Trench",
+      "material": {
+        "name": "Air",
+        "electrical_conductivity": 0.0,
+        "thermal_conductivity": 0.026,
+        "density": 1.225,
+        "heat_capacity": 1005.0,
+        "thickness_um": 2.0
+      }
+    }
+  },
+  "background": {
+    "name": "Silicon dioxide",
+    "electrical_conductivity": 0.0,
+    "thermal_conductivity": 1.4,
+    "density": 2200.0,
+    "heat_capacity": 703.0,
+    "thickness_um": 2.0
+  },
+  "heaters": [
+    {
+      "name": "H1",
+      "point_a": [
+        2271.1965,
+        -1517.2125
+      ],
+      "point_b": [
+        2417.8215,
+        -1517.2125
+      ]
+    },
+    {
+      "name": "H2",
+      "point_a": [
+        2271.1965,
+        -1367.2125
+      ],
+      "point_b": [
+        2417.8215,
+        -1367.2125
+      ]
+    },
+    {
+      "name": "H3",
+      "point_a": [
+        2271.1965,
+        -1217.2125
+      ],
+      "point_b": [
+        2417.8215,
+        -1217.2125
+      ]
+    },
+    {
+      "name": "H4",
+      "point_a": [
+        1711.1965,
+        -1442.2125
+      ],
+      "point_b": [
+        1857.8215,
+        -1442.2125
+      ]
+    },
+    {
+      "name": "H5",
+      "point_a": [
+        1711.1965,
+        -1217.2125
+      ],
+      "point_b": [
+        1857.8215,
+        -1217.2125
+      ]
+    },
+    {
+      "name": "H6",
+      "point_a": [
+        1331.1965,
+        -1517.2125
+      ],
+      "point_b": [
+        1477.8215,
+        -1517.2125
+      ]
+    },
+    {
+      "name": "H7",
+      "point_a": [
+        1331.1965,
+        -1292.2125
+      ],
+      "point_b": [
+        1477.8215,
+        -1292.2125
+      ]
+    },
+    {
+      "name": "H8",
+      "point_a": [
+        951.1965,
+        -1442.2125
+      ],
+      "point_b": [
+        1097.8215,
+        -1442.2125
+      ]
+    },
+    {
+      "name": "H9",
+      "point_a": [
+        951.1965,
+        -1217.2125
+      ],
+      "point_b": [
+        1097.8215,
+        -1217.2125
+      ]
+    },
+    {
+      "name": "H10",
+      "point_a": [
+        391.1965,
+        -1517.2125
+      ],
+      "point_b": [
+        537.8215,
+        -1517.2125
+      ]
+    },
+    {
+      "name": "H11",
+      "point_a": [
+        391.1965,
+        -1367.2125
+      ],
+      "point_b": [
+        537.8215,
+        -1367.2125
+      ]
+    },
+    {
+      "name": "H12",
+      "point_a": [
+        391.1965,
+        -1217.2125
+      ],
+      "point_b": [
+        537.8215,
+        -1217.2125
+      ]
+    }
+  ],
+  "pads": [
+    {
+      "name": "P1",
+      "kind": "Off (0 V)",
+      "x": 2516.5868,
+      "y": -1793.0384,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": "H3"
+    },
+    {
+      "name": "P2",
+      "kind": "Off (0 V)",
+      "x": 2474.2777,
+      "y": -1793.0384,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P3",
+      "kind": "Off (0 V)",
+      "x": 2431.9686,
+      "y": -1790.6879,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P4",
+      "kind": "Off (0 V)",
+      "x": 2335.5978,
+      "y": -1788.3374,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P5",
+      "kind": "Off (0 V)",
+      "x": 1990.0733,
+      "y": -1774.2343,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P6",
+      "kind": "Off (0 V)",
+      "x": 1938.3622,
+      "y": -1774.2343,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P7",
+      "kind": "Off (0 V)",
+      "x": 1703.3115,
+      "y": -1762.4818,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P8",
+      "kind": "Off (0 V)",
+      "x": 1538.776,
+      "y": -1762.4818,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P9",
+      "kind": "Off (0 V)",
+      "x": 1491.7659,
+      "y": -1748.3787,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P10",
+      "kind": "Off (0 V)",
+      "x": 1306.0758,
+      "y": -1755.4303,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P11",
+      "kind": "Off (0 V)",
+      "x": 1195.602,
+      "y": -1764.8323,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P12",
+      "kind": "Off (0 V)",
+      "x": 1146.2413,
+      "y": -1753.0798,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P13",
+      "kind": "Off (0 V)",
+      "x": 885.33509,
+      "y": -1750.7292,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P14",
+      "kind": "Off (0 V)",
+      "x": 720.79961,
+      "y": -1727.2242,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P15",
+      "kind": "Off (0 V)",
+      "x": 680.84099,
+      "y": -1729.5747,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P16",
+      "kind": "Off (0 V)",
+      "x": 624.42883,
+      "y": -1727.2242,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    },
+    {
+      "name": "P17",
+      "kind": "Off (0 V)",
+      "x": 354.12054,
+      "y": -1734.2757,
+      "waveform": {
+        "kind": "off",
+        "value": 0.0,
+        "high": 0.0,
+        "period_s": 0.001,
+        "duty": 0.5,
+        "delay_s": 0.0
+      },
+      "heater": ""
+    }
+  ],
+  "resistors": [
+    {
+      "name": "R1",
+      "node_a": "P1",
+      "node_b": "H3:B",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R2",
+      "node_a": "P2",
+      "node_b": "H2:B",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R3",
+      "node_a": "P3",
+      "node_b": "H1:B",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R4",
+      "node_a": "H3:A",
+      "node_b": "H2:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R5",
+      "node_a": "H2:A",
+      "node_b": "H1:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R6",
+      "node_a": "H1:A",
+      "node_b": "P4",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R7",
+      "node_a": "P5",
+      "node_b": "H5:B",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R8",
+      "node_a": "P6",
+      "node_b": "H4:B",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R9",
+      "node_a": "H5:A",
+      "node_b": "H4:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R10",
+      "node_a": "H4:A",
+      "node_b": "P7",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R11",
+      "node_a": "H7:B",
+      "node_b": "P8",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R12",
+      "node_a": "H6:B",
+      "node_b": "P9",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R13",
+      "node_a": "H7:A",
+      "node_b": "H6:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R14",
+      "node_a": "H6:A",
+      "node_b": "P10",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R15",
+      "node_a": "H9:B",
+      "node_b": "P11",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R16",
+      "node_a": "P12",
+      "node_b": "H8:B",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R17",
+      "node_a": "H9:A",
+      "node_b": "H8:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R18",
+      "node_a": "H8:A",
+      "node_b": "P13",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R19",
+      "node_a": "H12:B",
+      "node_b": "P14",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R20",
+      "node_a": "H11:B",
+      "node_b": "P15",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R21",
+      "node_a": "H10:B",
+      "node_b": "P16",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R22",
+      "node_a": "H12:A",
+      "node_b": "H11:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R23",
+      "node_a": "H11:A",
+      "node_b": "H10:A",
+      "resistance_ohm": 10.0
+    },
+    {
+      "name": "R24",
+      "node_a": "H10:A",
+      "node_b": "P17",
+      "resistance_ohm": 10.0
+    }
+  ],
+  "settings": {
+    "thermal_grid_um": "2.0",
+    "margin_um": "20.0",
+    "electrical_grid_um": "auto",
+    "contact_um": "3.0",
+    "total_us": "2000.0",
+    "step_us": "5.0",
+    "ambient_c": "20.0",
+    "substrate_h": "700000.0",
+    "frames": "101",
+    "start_steady": false,
+    "domain": null
+  },
+  "probes": [
+    "S1.1",
+    "S1.2",
+    "S1.3",
+    "S2.1",
+    "S2.2",
+    "S3.1",
+    "S3.2",
+    "S4.1",
+    "S4.2",
+    "S5.1",
+    "S5.2",
+    "S5.3"
+  ]
+}
