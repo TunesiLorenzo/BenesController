@@ -50,7 +50,14 @@ from benes.thermal.model import (
     suggest_contacts,
     thermal_grid_shape,
 )
+from benes.core.network import BenesNetwork
 from benes.thermal.layout_view import LayoutView
+from benes.thermal.live import StepResponse, compute_step_response
+from benes.thermal.optics import (DEFAULT_EXTINCTION_DB, MziPhase, OpticalResult, detected_dbm, load_calibration,
+                                  parse_bandwidths,
+                                  mw_to_dbm, optical_outputs)
+from benes.thermal.optics import parse_input_dbm as _parse_inputs
+from benes.thermal.optics import parse_routes, route_states
 from benes.thermal.project import DEFAULT_SETTINGS, Project, default_setting, key_text
 
 # Notebook tabs that are not yet mapped have a 1x1 px canvas; constrained layout
@@ -114,6 +121,28 @@ def _plain(text) -> str:
     return str(text).replace("$", r"\$")
 
 
+def _extinction(text) -> float | None:
+    """None keeps each MZI's fitted extinction ratio; a number applies to every MZI."""
+    text = str(text).strip()
+    if text.lower() in ("", "fitted", "fit", "calibration"):
+        return None
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError("Extinction ratio must be a number in dB, or 'fitted'") from exc
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("Extinction ratio must be a positive number of dB, or 'fitted'")
+    return value
+
+
+def _hz(value: float) -> str:
+    return f"{value / 1e3:g} kHz" if value >= 1e3 else f"{value:g} Hz"
+
+
+def _dbm(value: float) -> str:
+    return f"{value:8.2f}" if np.isfinite(value) else "    -inf"
+
+
 def _number(variable: tk.StringVar, label: str) -> float:
     try:
         value = float(variable.get())
@@ -164,6 +193,11 @@ class ThermalSimulatorApp(tk.Tk):
         self._live_image = None
         self._live_pending = False
         self.result_handle = None
+        self.optical: OpticalResult | None = None
+        self.calibration: dict[str, MziPhase] = {}
+        self._setup_dir: Path | None = None
+        self._optical_text = None
+        self._optical_markers = ()
         self._electrical_text = None
         self._time_markers = ()
         self._electrical_markers = ()
@@ -293,6 +327,7 @@ class ThermalSimulatorApp(tk.Tk):
         self._buttons(box, ("Add pad (click)", self.start_pad_pick), ("Edit...", self.edit_pad),
                       ("Remove", self.remove_pads))
         self._buttons(box, ("Set waveform of selected...", self.edit_selected_waveforms))
+        self._buttons(box, ("Switch states from calibration...", self.set_switch_states))
         ttk.Label(box, text="Resistors").pack(anchor="w", pady=(8, 0))
         self.resistor_tree = self._tree(box, (("name", "Name", 95), ("a", "Node A", 80), ("b", "Node B", 80),
                                               ("ohm", "Ω", 60)), height=6, selectmode="extended")
@@ -349,6 +384,42 @@ class ThermalSimulatorApp(tk.Tk):
                        "the heated arm is underneath its metal heater.").pack(anchor="w", pady=(5, 0))
         self.load_benes_arm_probes()
 
+        box = self._section(controls, "7. Optical outputs (MZI phase model)")
+        self.optical_enabled = tk.BooleanVar(value=settings["optical_enabled"])
+        ttk.Checkbutton(box, text="Compute the port powers after each run", variable=self.optical_enabled
+                        ).pack(anchor="w")
+        self.optical_inputs = self._entry_row(box, "Inputs In1 … In6 (dBm, off = dark)", settings["optical_inputs_dbm"])
+        self.optical_x_pi = self._entry_row(box, "x_π without a fit (mW)", settings["optical_x_pi_mw"])
+        self.optical_loss = self._entry_row(box, "Loss per MZI (dB)", settings["optical_loss_db"])
+        self.optical_extinction = self._entry_row(box, "Extinction ratio (dB, or fitted)",
+                                                  settings["optical_extinction_db"])
+        self.optical_use_phase0 = tk.BooleanVar(value=settings["optical_use_phase0"])
+        ttk.Checkbutton(box, text="Use the fitted phase at 0 V (else ideal cross)", variable=self.optical_use_phase0
+                        ).pack(anchor="w", pady=(4, 0))
+        self.detector_enabled = tk.BooleanVar(value=settings["detector_enabled"])
+        ttk.Checkbutton(box, text="Photodiode head response (single pole)", variable=self.detector_enabled,
+                        command=self.redraw_detector).pack(anchor="w", pady=(4, 0))
+        self.detector_bandwidth = self._entry_row(box, "Head −3 dB (Hz, or range)", settings["detector_bandwidth_hz"])
+        self._detector_after = None
+        self.detector_bandwidth.trace_add("write", lambda *_args: self._schedule_detector())
+        self.optical_calibration = tk.StringVar(value=settings["optical_calibration"])
+        self.calibration_label = ttk.Label(box, text="", wraplength=350)
+        self.calibration_label.pack(anchor="w", pady=(4, 0))
+        self._buttons(box, ("Calibration folder...", self.pick_calibration), ("Clear", self.clear_calibration),
+                      ("Recompute", lambda: self.compute_optics(select=True)))
+        ttk.Button(box, text="Live switching (continuous)...", command=self.start_live_switching
+                   ).pack(fill="x", pady=(5, 0))
+        ttk.Label(box, wraplength=350, text="Each MZI's phase is phase0 + π·x / x_π, with x its hot − cold arm "
+                  "rise divided by its own steady arm gain: the heater power in mW that would give the same "
+                  "rise, which includes crosstalk from the other heaters. Probes for every MZI whose heater is "
+                  "simulated are added automatically. Inputs are separate lasers: their powers add at the outputs. "
+                  "Fits come from mzi_calibration.json files (x in heater mW, as the cold sweeps). The extinction "
+                  f"ratio is the share left in the dark port at cross and at bar; 'fitted' takes each MZI's swept "
+                  f"max/min ({DEFAULT_EXTINCTION_DB:g} dB without a fit). Input dBm is the power in the input "
+                  "waveguide: grating-coupler losses are not modelled."
+                  ).pack(anchor="w", pady=(4, 0))
+        self._show_calibration()
+
         self.run_button = ttk.Button(controls, text="Run transient", style="Accent.TButton",
                                      command=self.run_simulation)
         self.run_button.pack(fill="x", pady=(0, 4))
@@ -367,7 +438,7 @@ class ThermalSimulatorApp(tk.Tk):
             raise RuntimeError("matplotlib is required") from exc
         _style_matplotlib()
         self.plot_pages, self.figures, self.canvases, self.toolbars = {}, {}, {}, {}
-        for name in ("Layout", "Temperature", "Electrical"):
+        for name in ("Layout", "Temperature", "Electrical", "Optical"):
             page = ttk.Frame(self.views)
             self.views.add(page, text=name)
             figure = Figure(figsize=(7, 5), dpi=100, layout="constrained")
@@ -392,7 +463,7 @@ class ThermalSimulatorApp(tk.Tk):
 
         self.time_var = tk.DoubleVar(value=0)
         self.scales = []
-        for page in ("Temperature", "Electrical"):
+        for page in ("Temperature", "Electrical", "Optical"):
             timeline = ttk.Frame(self.plot_pages[page], padding=(8, 4))
             timeline.pack(fill="x", side="bottom", before=self.toolbars[page])
             if page == "Temperature":
@@ -417,6 +488,7 @@ class ThermalSimulatorApp(tk.Tk):
         self._blank("Layout", "Load a GDS file")
         self._blank("Temperature", "Run a transient")
         self._blank("Electrical", "Run a transient")
+        self._blank("Optical", "Enable section 7 and run a transient")
 
     def _frame_label_var(self):
         if not hasattr(self, "frame_time_var"):
@@ -497,6 +569,7 @@ class ThermalSimulatorApp(tk.Tk):
                 return False
             gds = Path(picked)
         self.project = project
+        self._setup_dir = path.parent
         self._apply_settings(project.settings)
         if not self.load_path(gds, project.cell or None, keep_project=True):
             return False
@@ -529,15 +602,28 @@ class ThermalSimulatorApp(tk.Tk):
             "handle_enabled": bool(self.handle_enabled.get()),
             "handle_grid_um": self.handle_grid.get(), "handle_margin_um": self.handle_margin.get(),
             "mount_h": self.mount_h.get(), "trench_depth_um": self.trench_depth.get(),
+            "optical_enabled": bool(self.optical_enabled.get()), "optical_inputs_dbm": self.optical_inputs.get(),
+            "optical_extinction_db": self.optical_extinction.get(),
+            "optical_calibration": self.optical_calibration.get(), "optical_x_pi_mw": self.optical_x_pi.get(),
+            "optical_loss_db": self.optical_loss.get(), "optical_use_phase0": bool(self.optical_use_phase0.get()),
+            "detector_enabled": bool(self.detector_enabled.get()),
+            "detector_bandwidth_hz": self.detector_bandwidth.get(),
         }
         if validate:
             labels = {"thermal_grid_um": "Thermal grid", "margin_um": "Margin", "contact_um": "Contact diameter",
                       "total_us": "Total time", "step_us": "Time step", "ambient_c": "Ambient",
                       "substrate_h": "Substrate h", "frames": "Map frames", "handle_grid_um": "Handle grid",
-                      "handle_margin_um": "Handle margin", "mount_h": "Mount h", "trench_depth_um": "Trench depth"}
+                      "handle_margin_um": "Handle margin", "mount_h": "Mount h", "trench_depth_um": "Trench depth",
+                      "optical_x_pi_mw": "x_π", "optical_loss_db": "Loss per MZI"}
             for key, label in labels.items():
                 values[key] = _number(tk.StringVar(value=values[key]), label)
             values["frames"] = int(values["frames"])
+            if values["optical_x_pi_mw"] <= 0:
+                raise ValueError("x_π must be positive")
+            parse_bandwidths(values["detector_bandwidth_hz"])
+            if values["optical_enabled"]:
+                _parse_inputs(values["optical_inputs_dbm"])
+                _extinction(values["optical_extinction_db"])
         return values
 
     def _apply_settings(self, settings):
@@ -553,6 +639,15 @@ class ThermalSimulatorApp(tk.Tk):
             variable.set(str(merged[key]))
         self.start_steady.set(bool(merged["start_steady"]))
         self.handle_enabled.set(bool(merged["handle_enabled"]))
+        for key, variable in (("optical_inputs_dbm", self.optical_inputs), ("optical_x_pi_mw", self.optical_x_pi),
+                              ("optical_extinction_db", self.optical_extinction),
+                              ("optical_loss_db", self.optical_loss), ("optical_calibration", self.optical_calibration),
+                              ("detector_bandwidth_hz", self.detector_bandwidth)):
+            variable.set(str(merged[key]))
+        self.detector_enabled.set(bool(merged["detector_enabled"]))
+        self.optical_enabled.set(bool(merged["optical_enabled"]))
+        self.optical_use_phase0.set(bool(merged["optical_use_phase0"]))
+        self.load_calibration_path(merged["optical_calibration"], quiet=True)
         self.refresh_domain()
 
     # -------------------------------------------------------------- tables
@@ -623,6 +718,98 @@ class ThermalSimulatorApp(tk.Tk):
 
     def clear_probes(self):
         self.probe_tree.selection_remove(self.probe_tree.selection())
+
+    def probe_heater(self, name):
+        """Name of the simulated heater on an MZI's hot arm (H3 or mzi3 for mzi3), or None."""
+        device = self.probe_devices.get(name, "")
+        heaters = {heater.name for heater in self.project.heaters}
+        for candidate in ("H" + device.removeprefix("mzi"), device):
+            if candidate in heaters:
+                return candidate
+        return None
+
+    # ------------------------------------------------------------- optics
+    def _calibration_path(self, text) -> Path | None:
+        if not str(text).strip():
+            return None
+        path = Path(text)
+        if not path.is_absolute() and self._setup_dir is not None and (self._setup_dir / path).exists():
+            path = self._setup_dir / path
+        return path
+
+    def pick_calibration(self):
+        folder = filedialog.askdirectory(parent=self, title="Folder with mzi_calibration.json (searched below too)")
+        if folder:
+            self.load_calibration_path(folder)
+
+    def load_calibration_path(self, text, quiet=False) -> bool:
+        path = self._calibration_path(text)
+        found = load_calibration(path) if path is not None and path.exists() else {}
+        if path is not None and not found and not quiet:
+            messagebox.showerror("No calibration", f"No trusted mzi_calibration.json fit (x in mW) under {path}",
+                                 parent=self)
+            return False
+        self.calibration = found
+        if path is None or found:
+            self.optical_calibration.set(str(text))
+        self._show_calibration(path is not None and not found)
+        return bool(found)
+
+    def clear_calibration(self):
+        self.calibration = {}
+        self.optical_calibration.set("")
+        self._show_calibration()
+
+    def _show_calibration(self, missing=False):
+        if not hasattr(self, "calibration_label"):
+            return
+        if missing:
+            text = f"Calibration not found: {self.optical_calibration.get()}. Every MZI uses x_π above, phase 0."
+        elif not self.calibration:
+            text = "No calibration: every MZI uses x_π above and phase 0 (ideal cross at 0 V)."
+        else:
+            x_pi = [fit.x_pi_mw for fit in self.calibration.values()]
+            sources = sorted({fit.source for fit in self.calibration.values()})
+            text = (f"{len(self.calibration)} MZI fits, x_π {min(x_pi):.1f}–{max(x_pi):.1f} mW, from "
+                    + ", ".join(sources))
+        self.calibration_label.configure(text=text)
+
+    def optical_models(self) -> dict[str, MziPhase]:
+        x_pi = _number(self.optical_x_pi, "x_π")
+        if x_pi <= 0:
+            raise ValueError("x_π must be positive")
+        extinction = _extinction(self.optical_extinction.get())
+        models = {}
+        for name in BenesNetwork().switches:
+            fit = self.calibration.get(name)
+            if fit is None:
+                fit = MziPhase(x_pi, 0.0, DEFAULT_EXTINCTION_DB, "default")
+            elif not self.optical_use_phase0.get():
+                fit = dataclasses.replace(fit, phase0_rad=0.0)
+            if extinction is not None or fit.extinction_db is None:
+                fit = dataclasses.replace(fit, extinction_db=extinction or DEFAULT_EXTINCTION_DB)
+            models[name] = fit
+        return models
+
+    def compute_optics(self, select=False, quiet=False):
+        if self.result is None:
+            if not quiet:
+                messagebox.showinfo("No results", "Run a transient first.", parent=self)
+            return
+        try:
+            inputs = _parse_inputs(self.optical_inputs.get())
+            models = self.optical_models()
+            loss = _number(self.optical_loss, "Loss per MZI")
+            self.optical = optical_outputs(self.result, models, inputs, loss)
+        except Exception as exc:
+            self.optical = None
+            if not quiet:
+                messagebox.showerror("Optical model", str(exc), parent=self)
+            self._blank("Optical", f"Optical model: {exc}")
+            return
+        self.draw_optical()
+        if select:
+            self.views.select(self.plot_pages["Optical"])
 
     # -------------------------------------------------------------- layers
     def edit_layer(self):
@@ -839,6 +1026,49 @@ class ThermalSimulatorApp(tk.Tk):
                                  parent=self)
             return
         self.set_waveforms({p.name for p in pads}, dialog.waveform)
+
+    def switch_pad(self, switch) -> Pad | None:
+        """Drive pad of a switch's heater: the pad controlling H<n> (or mzi<n>), else the pad named V<n>."""
+        device = self.probe_devices.get(switch, "")
+        number = device.removeprefix("mzi")
+        drives = [pad for pad in self.project.pads if pad.kind == "Drive"]
+        for pad in drives:
+            if pad.heater and pad.heater in ("H" + number, device):
+                return pad
+        return next((pad for pad in drives if pad.name == "V" + number), None)
+
+    def set_switch_states(self):
+        """Put each switch's drive pad at its calibrated cross / bar voltage, optionally stepping one."""
+        has_voltages = any(fit.cross_voltage_v is not None or fit.bar_voltage_v is not None
+                           for fit in self.calibration.values())
+        if not has_voltages:
+            if not messagebox.askokcancel(
+                    "No calibration voltages", "The calibrated cross / bar voltages come from mzi_calibration.json "
+                    "(e.g. benes/ThermalData/mzi_cold_calibrations). Pick the calibration folder now?", parent=self):
+                return
+            self.pick_calibration()
+            if not any(fit.cross_voltage_v is not None for fit in self.calibration.values()):
+                return
+        rows = [(name, self.switch_pad(name), self.calibration.get(name)) for name in BenesNetwork().switches]
+        if not any(pad for _, pad, _ in rows):
+            messagebox.showinfo("No drive pads", "No Drive pad controls an MZI heater (section 4).", parent=self)
+            return
+        try:
+            delay_us = 0.1 * _number(self.total_us, "Total time")
+        except ValueError:
+            delay_us = 100.0
+        dialog = SwitchStateDialog(self, rows, f"{delay_us:.4g}")
+        self.wait_window(dialog)
+        if dialog.result is None:
+            return
+        waveforms, inputs, summary = dialog.result
+        self.project.pads = [dataclasses.replace(p, waveform=waveforms[p.name]) if p.name in waveforms else p
+                             for p in self.project.pads]
+        if inputs is not None:
+            self.optical_inputs.set(inputs)
+        self._clear_result()
+        self.refresh_pads()
+        self._set_status(summary)
 
     def set_waveforms(self, names, waveform: Waveform):
         self.project.pads = [dataclasses.replace(p, waveform=waveform) if p.name in names else p
@@ -1458,6 +1688,8 @@ class ThermalSimulatorApp(tk.Tk):
     def _clear_result(self):
         self.stop_playback()
         self.result = None
+        self.optical = None
+        self._optical_text = None
         self.summary_var.set("")
 
     def run_simulation(self):
@@ -1468,21 +1700,15 @@ class ThermalSimulatorApp(tk.Tk):
             return
         try:
             settings = self._settings_dict()
-            if not self.solve_heaters():
+            prepared = self._prepare_model(settings, settings["optical_enabled"])
+            if prepared is None:
                 return
-            solutions = [self.solutions[h.name] for h in self.project.heaters]
-            circuit = CircuitNetwork([(s.heater, s.resistance_ohm) for s in solutions],
-                                     self.project.pads, self.project.resistors)
-            if not circuit.channels:
-                raise ValueError("Add at least one Drive pad with a waveform")
+            solutions, circuit, probes, probe_heaters, bounds = prepared
             if all(pad.waveform.kind == "off" for pad in circuit.channels):
                 raise ValueError("Every Drive pad is Off (0 V): no heater gets any power, so the whole map would "
                                  "stay at the ambient temperature.\n\nSelect the drive pads (V1 … V12) in the pad "
                                  "table and click 'Set waveform of selected...' to give them a voltage, step, "
                                  "square wave or temperature target.")
-            probes = self.selected_probes()
-            bounds = settings["domain"] or network_domain(solutions, probes, self.layout.um(settings["margin_um"]))
-            _check_inside(bounds, solutions, probes)
         except Exception as exc:
             messagebox.showerror("Invalid model", str(exc), parent=self)
             return
@@ -1531,7 +1757,7 @@ class ThermalSimulatorApp(tk.Tk):
                     grid, solutions, circuit, settings["total_us"] * 1e-6, settings["step_us"] * 1e-6,
                     settings["ambient_c"], settings["substrate_h"], probes, settings["frames"],
                     settings["start_steady"], progress=progress, cancelled=self._cancel.is_set, live=live,
-                    handle=handle)
+                    handle=handle, probe_heaters=probe_heaters or None)
             except SimulationCancelled:
                 self.after(0, lambda: self._finish_run(None, None, None, heaters, "Simulation cancelled"))
                 return
@@ -1539,6 +1765,125 @@ class ThermalSimulatorApp(tk.Tk):
                 self.after(0, lambda error=exc: self._finish_run(None, None, None, heaters, error))
                 return
             self.after(0, lambda: self._finish_run(result, grid, circuit, heaters, None, handle))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _prepare_model(self, settings, optical):
+        """Heater solutions, circuit, probes, probe → heater map and thermal box; None if heaters fail."""
+        if not self.solve_heaters():
+            return None
+        solutions = [self.solutions[h.name] for h in self.project.heaters]
+        circuit = CircuitNetwork([(s.heater, s.resistance_ohm) for s in solutions],
+                                 self.project.pads, self.project.resistors)
+        if not circuit.channels:
+            raise ValueError("Add at least one Drive pad")
+        probes = self.selected_probes()
+        probe_heaters, added = {}, ()
+        if optical:
+            # Every MZI with a simulated heater gets a probe: its arm rise drives the optical phase.
+            probe_heaters = {name: heater for name in self.arm_probes
+                             if (heater := self.probe_heater(name)) is not None}
+            chosen = {probe.name for probe in probes}
+            added = tuple(self.arm_probes[name] for name in probe_heaters if name not in chosen)
+        bounds = settings["domain"] or network_domain(solutions, probes + added, self.layout.um(settings["margin_um"]))
+        _check_inside(bounds, solutions, probes)
+        probes += tuple(probe for probe in added if _inside(bounds, probe))
+        inside = {probe.name for probe in probes}
+        probe_heaters = {name: heater for name, heater in probe_heaters.items() if name in inside}
+        return solutions, circuit, probes, probe_heaters, bounds
+
+    # ------------------------------------------------------- live switching
+    LIVE_KEYS = ("thermal_grid_um", "margin_um", "electrical_grid_um", "contact_um", "substrate_h", "domain",
+                 "handle_enabled", "handle_grid_um", "handle_margin_um", "mount_h", "trench_depth_um")
+
+    def start_live_switching(self):
+        """Build (or reuse) the step responses of every heater, then open the live switching window."""
+        if self._running or not self._require_layout():
+            return
+        if not self.project.heaters:
+            messagebox.showinfo("No heaters", "Define at least one heater (section 3).", parent=self)
+            return
+        try:
+            settings = self._settings_dict()
+            inputs = _parse_inputs(self.optical_inputs.get())
+            models = self.optical_models()
+            loss = _number(self.optical_loss, "Loss per MZI")
+            prepared = self._prepare_model(settings, True)
+            if prepared is None:
+                return
+            solutions, circuit, probes, probe_heaters, bounds = prepared
+            if not probe_heaters:
+                raise ValueError("No MZI heater lies inside the thermal box: the live view needs at least one "
+                                 "MZI whose heater (H1 … H12) is simulated.")
+        except Exception as exc:
+            messagebox.showerror("Invalid model", str(exc), parent=self)
+            return
+        self.project.settings = settings
+        data = json.loads(self.project.to_json())
+        data["settings"] = {key: settings.get(key) for key in self.LIVE_KEYS}
+        data["probes"] = sorted(probe.name for probe in probes)
+        key = json.dumps(data, sort_keys=True)
+        cached = getattr(self, "_live_model", None)
+
+        def open_window(response: StepResponse):
+            from benes.thermal.live_gui import LiveWindow
+
+            old = getattr(self, "live_window", None)
+            if old is not None and old.winfo_exists():
+                old.destroy()
+            self.live_window = LiveWindow(self, response, circuit, probe_heaters, models, inputs, loss)
+
+        if cached is not None and cached[0] == key:
+            open_window(cached[1])
+            return
+        layers, background, layout = dict(self.project.layers), self.project.background, self.layout
+        handle_material = self.project.handle
+        self._running = True
+        self._cancel.clear()
+        self.run_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+        self.progress.configure(value=0)
+        self._set_status("Live model: rasterising the thermal stack...")
+
+        def progress(time_s, residual):
+            share = min(100.0, 100 * np.log10(1 / max(residual, 1e-9)) / np.log10(1 / 2e-3))
+            self.after(0, lambda: (self.progress.configure(value=max(0.0, share)), self._set_status(
+                f"Live model: step responses integrated to {time_s * 1e3:.4g} ms, "
+                f"{100 * residual:.2g}% from steady...")))
+
+        def worker():
+            try:
+                grid = build_thermal_grid(layout, layers, background, bounds, settings["thermal_grid_um"])
+                handle = None
+                if settings["handle_enabled"]:
+                    handle = build_handle_grid(layout, layers, handle_material, bounds, settings["handle_grid_um"],
+                                               settings["handle_margin_um"], settings["trench_depth_um"],
+                                               settings["mount_h"])
+                response = compute_step_response(grid, solutions, settings["substrate_h"], probes, handle,
+                                                 progress=progress, cancelled=self._cancel.is_set)
+            except Exception as exc:
+                self.after(0, lambda error=exc: finish(None, error))
+                return
+            self.after(0, lambda: finish(response, None))
+
+        def finish(response, error):
+            self._running = False
+            self.run_button.configure(state="normal")
+            self.cancel_button.configure(state="disabled")
+            if error is not None:
+                self.progress.configure(value=0)
+                if isinstance(error, SimulationCancelled):
+                    self._set_status("Live model cancelled")
+                else:
+                    self._set_status("Live model failed")
+                    messagebox.showerror("Live model failed", str(error), parent=self)
+                return
+            self.progress.configure(value=100)
+            self._live_model = (key, response)
+            note = "" if response.settled else " (not fully settled: raise mount h or substrate h)"
+            self._set_status(f"Live model ready: {len(response.probe_names)} MZIs, settles in "
+                             f"{response.settle_s * 1e3:.3g} ms{note}")
+            open_window(response)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1606,9 +1951,14 @@ class ThermalSimulatorApp(tk.Tk):
             f"{result.heater_temperature_c[hottest].max():.2f} °C  |  grid {grid.shape[1]}x{grid.shape[0]}")
         notes = [f"{name} → {v:.4g} V" for name, v in result.temperature_voltages.items()]
         self._set_status("Simulation complete" + ("; temperature targets: " + ", ".join(notes) if notes else ""))
+        self.optical = None
         self.draw_temperature()
         self.draw_electrical()
         self.views.select(self.plot_pages["Temperature"])
+        if self.project.settings.get("optical_enabled"):
+            self.compute_optics()
+        else:
+            self._blank("Optical", "Enable section 7 (or click Recompute there) for the port powers")
 
     # ------------------------------------------------------------ results
     def _step_index(self, frame_index):
@@ -1717,6 +2067,104 @@ class ThermalSimulatorApp(tk.Tk):
                                          for axis in (power_ax, current_ax))
         self.show_frame(self.time_var.get())
 
+    def draw_optical(self):
+        optical = self.optical
+        if optical is None:
+            return
+        figure = self.figures["Optical"]
+        figure.clear()
+        layout = figure.add_gridspec(2, 2, width_ratios=(1.5, 1.0))
+        port_ax = figure.add_subplot(layout[0, 0])
+        phase_ax = figure.add_subplot(layout[1, 0], sharex=port_ax)
+        text_ax = figure.add_subplot(layout[:, 1])
+        text_ax.set_axis_off()
+        time_us = optical.times_s * 1e6
+        colors = __import__("matplotlib").colormaps["tab20"]
+        heads = self.detected_output()
+        styles = ("--", ":")                      # slowest head dashed, fastest dotted
+        for port in range(optical.output_dbm.shape[0]):
+            color = colors(2 * port % 20)
+            port_ax.plot(time_us, optical.output_dbm[port], color=color, label=f"Out{port + 1}")
+            for (_, detected), style in zip(heads, styles):
+                port_ax.plot(time_us, detected[port], color=color, linestyle=style, linewidth=1.2)
+            if len(heads) == 2:
+                low, high = heads[0][1][port], heads[1][1][port]
+                shown = np.isfinite(low) & np.isfinite(high)
+                if shown.any():
+                    port_ax.fill_between(time_us, np.where(shown, low, np.nan), np.where(shown, high, np.nan),
+                                         color=color, alpha=0.15, linewidth=0)
+        lit = ", ".join(f"In{k + 1} {v:g} dBm" for k, v in sorted(optical.input_dbm.items()))
+        title = f"Output port power ({lit})"
+        for (bandwidth, _), style in zip(heads, styles):
+            port_ax.plot([], [], color=TEXT, linestyle=style, label=f"head {_hz(bandwidth)}")
+        if heads:
+            title += "; head, single pole: " + " to ".join(_hz(b) for b, _ in heads)
+        port_ax.set_title(_plain(title))
+        port_ax.set_ylabel("Power (dBm)")
+        top = float(np.nanmax(np.where(np.isfinite(optical.output_dbm), optical.output_dbm, np.nan)))
+        port_ax.set_ylim(top - 60, top + 3)    # 60 dB of range: the leak floors stay visible
+        port_ax.legend(fontsize=6, ncol=3, loc="lower left")
+        for number, name in enumerate(optical.switch_names):
+            phase_ax.plot(time_us, optical.phase_rad[number] / np.pi, color=colors(number % 20), label=_plain(name))
+        phase_ax.axhline(0, color=WIRE, linewidth=0.6)
+        phase_ax.axhline(1, color=WIRE, linewidth=0.6, linestyle="--")
+        phase_ax.set_title("MZI phase (0 = cross, 1 = bar)")
+        phase_ax.set_ylabel("φ / π")
+        phase_ax.set_xlabel("Time (µs)")
+        phase_ax.legend(fontsize=6, ncol=4, loc="upper left")
+        for axis in (port_ax, phase_ax):
+            axis.grid(alpha=0.25)
+        self._optical_text = text_ax.text(0.0, 1.0, "", va="top", ha="left", family="monospace", fontsize=7.5,
+                                          transform=text_ax.transAxes)
+        self._optical_markers = tuple(axis.axvline(0, color=ACCENT, linewidth=0.9) for axis in (port_ax, phase_ax))
+        self.show_frame(self.time_var.get())
+
+    def _schedule_detector(self):
+        if self._detector_after is not None:
+            self.after_cancel(self._detector_after)
+        self._detector_after = self.after(500, self.redraw_detector)
+
+    def redraw_detector(self):
+        self._detector_after = None
+        self._detected = None
+        if self.optical is not None:
+            self.draw_optical()
+
+    def detected_output(self) -> list[tuple[float, np.ndarray]]:
+        """[(bandwidth Hz, port dBm as that head reports them)], slowest first; empty when off or invalid."""
+        if not self.detector_enabled.get() or self.optical is None:
+            return []
+        try:
+            bandwidths = parse_bandwidths(self.detector_bandwidth.get())
+            cached = getattr(self, "_detected", None)
+            if cached is None or cached[0] is not self.optical or cached[1] != bandwidths:
+                self._detected = (self.optical, bandwidths, [
+                    (b, detected_dbm(self.optical.times_s, self.optical.output_dbm, b)) for b in bandwidths])
+        except ValueError as exc:
+            self._set_status(f"Head response not drawn: {exc}")
+            return []
+        return self._detected[2]
+
+    def optical_text(self, step):
+        optical = self.optical
+        launched = float(mw_to_dbm(sum(10 ** (value / 10) for value in optical.input_dbm.values())))
+        heads = self.detected_output()
+        lines = [f"t = {optical.times_s[step] * 1e6:.6g} µs", "",
+                 f"Port      P (dBm)   vs input (dB, {launched:.2f} dBm in)"
+                 + "".join(f"  {_hz(b):>9}" for b, _ in heads)]
+        for port, power in enumerate(optical.output_dbm[:, step]):
+            lines.append(f"Out{port + 1:<4} {_dbm(power)}  {_dbm(power - launched)}"
+                         + "".join(f"   {_dbm(d[port, step])}" for _, d in heads))
+        if heads:
+            lines[2] += "  (head dBm)"
+        lines += ["", "MZI    heater x    φ/π", "       (mW, electrical: equiv. own-heater drive)"]
+        for number, name in enumerate(optical.switch_names):
+            phi = optical.phase_rad[number, step]
+            lines.append(f"{name:<6} {optical.drive_mw[number, step]:9.3g} {phi / np.pi:7.3f}")
+        if optical.notes:
+            lines += [""] + optical.notes
+        return "\n".join(lines)
+
     def circuit_text(self, step):
         result, circuit = self.result, self.result_circuit
         u = result.channel_voltage_v[:, step]
@@ -1755,6 +2203,11 @@ class ThermalSimulatorApp(tk.Tk):
             for marker in self._electrical_markers:
                 marker.set_xdata([time_us, time_us])
             self.canvases["Electrical"].draw_idle()
+        if self._optical_text is not None and self.optical is not None:
+            self._optical_text.set_text(_plain(self.optical_text(self._step_index(index))))
+            for marker in self._optical_markers:
+                marker.set_xdata([time_us, time_us])
+            self.canvases["Optical"].draw_idle()
 
     def toggle_playback(self):
         if self.result is None:
@@ -1797,6 +2250,25 @@ class ThermalSimulatorApp(tk.Tk):
         if path:
             self.export_results_path(Path(path))
 
+    def _optical_export(self) -> dict:
+        optical = self.optical
+        if optical is None:
+            return {}
+        inputs = np.full(optical.output_dbm.shape[0], -np.inf)
+        for port, power in optical.input_dbm.items():
+            inputs[port] = power
+        models = {name: dataclasses.asdict(model) for name, model in self.optical_models().items()}
+        heads = self.detected_output()
+        head = {} if not heads else {"optical_output_detected_dbm": np.stack([d for _, d in heads]),
+                                     "detector_bandwidth_hz": np.asarray([b for b, _ in heads])}
+        return {**head, "optical_switch_names": np.asarray(optical.switch_names), "optical_phase_rad": optical.phase_rad,
+                "optical_heater_drive_mw": optical.drive_mw, "optical_output_dbm": optical.output_dbm,
+                "optical_input_dbm": inputs,
+                "optical_notes": json.dumps({"models": models, "loss_db_per_mzi": self.optical_loss.get(),
+                                             "notes": optical.notes,
+                                             "phase": "phi = phase0 + pi x / x_pi; 0 = cross, pi = bar; x = "
+                                                      "hot - cold arm rise / own steady arm gain (mW)"})}
+
     def export_results_path(self, path: Path):
         result, grid = self.result, self.result_grid
         handle = self.result_handle
@@ -1820,6 +2292,8 @@ class ThermalSimulatorApp(tk.Tk):
                 handle_sublayer_thickness_m=handle.thickness_m if handle is not None else np.empty(0),
                 handle_top_temperature_c=result.handle_frames if result.handle_frames is not None
                 else np.empty((0, 0, 0)),
+                arm_gain_k_per_w=json.dumps(result.arm_gain_k_per_w),
+                **self._optical_export(),
                 setup=self.project.to_json(),
                 notes=json.dumps({
                     "heater_temperature": "Joule-power-weighted mean over each heater",
@@ -1834,6 +2308,13 @@ class ThermalSimulatorApp(tk.Tk):
         self._set_status(f"Exported {path}")
 
 
+def _inside(bounds, probe) -> bool:
+    x0, y0, x1, y1 = bounds
+    points = np.vstack((probe.hot_points, probe.cold_points))
+    return bool(points[:, 0].min() >= x0 and points[:, 1].min() >= y0 and
+                points[:, 0].max() <= x1 and points[:, 1].max() <= y1)
+
+
 def _check_inside(bounds, solutions, probes):
     """Heaters and selected probes must lie inside the thermal boundary."""
 
@@ -1843,9 +2324,7 @@ def _check_inside(bounds, solutions, probes):
         if hx0 < x0 or hy0 < y0 or hx1 > x1 or hy1 > y1:
             raise ValueError(f"Heater {solution.heater.name} is not inside the thermal boundary")
     for probe in probes:
-        points = np.vstack((probe.hot_points, probe.cold_points))
-        if (points[:, 0].min() < x0 or points[:, 1].min() < y0 or
-                points[:, 0].max() > x1 or points[:, 1].max() > y1):
+        if not _inside(bounds, probe):
             raise ValueError(f"MZI probe {probe.name} is not inside the thermal boundary; deselect it")
 
 
@@ -1990,6 +2469,163 @@ class WaveformDialog(_FormDialog):
 
     def collect(self):
         self.waveform = self.fields.waveform()
+        return {}
+
+
+SWITCH_STATES = {"keep": "keep", "off": "0 V", "cross": "cross", "bar": "bar"}
+
+
+class SwitchStateDialog(_FormDialog):
+    """Pick cross / bar / 0 V per switch (or fill them from lightpaths) and an optional step on one switch.
+
+    ``rows`` holds (switch, drive pad or None, calibration MziPhase or None). On Apply, ``result`` is
+    (pad name -> Waveform, new optical inputs text or None, status summary).
+    """
+
+    def __init__(self, parent, rows, delay_us="100"):
+        self.rows = rows
+        self.delay_us = delay_us
+        self.result = None
+        self._filled = ""
+        super().__init__(parent, "Switch states from calibration")
+
+    def build(self):
+        self.add_note("Each switch's pad is held at the voltage its calibration refined for cross or bar. "
+                      "'keep' leaves the pad's waveform as it is. Lightpaths fill the switches they cross and "
+                      "change as few as possible from the present choice.")
+        self.routes, _, entry = self.add_entry("Lightpaths In>Out", "routes", "")
+        entry.bind("<Return>", lambda _event: (self.fill_routes(), "break")[1])
+        ttk.Button(self.body, text="Set the switches on these paths", command=self.fill_routes).grid(
+            row=self.row, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        self.row += 1
+        self.light_inputs = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.body, text="Light only the path inputs (0 dBm) in section 7",
+                        variable=self.light_inputs).grid(row=self.row, column=0, columnspan=2, sticky="w")
+        self.row += 1
+        self.route_note = ttk.Label(self.body, text="", foreground=ACCENT, wraplength=320)
+        self.route_note.grid(row=self.row, column=0, columnspan=2, sticky="w")
+        self.row += 1
+
+        table = ttk.Frame(self.body)
+        table.grid(row=self.row, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.row += 1
+        for column, text in enumerate(("Switch", "Pad", "State", "Cross V", "Bar V")):
+            ttk.Label(table, text=text, foreground=ACCENT).grid(row=0, column=column, sticky="w", padx=(0, 10))
+        self.states = {}
+        for index, (name, pad, model) in enumerate(self.rows, start=1):
+            cross, bar = (model.cross_voltage_v, model.bar_voltage_v) if model else (None, None)
+            choices = ["keep"] + (["off"] if pad else []) + [s for s, v in (("cross", cross), ("bar", bar))
+                                                               if pad and v is not None]
+            variable = tk.StringVar(value=SWITCH_STATES[self._initial(pad, cross, bar)])
+            ttk.Label(table, text=name).grid(row=index, column=0, sticky="w", padx=(0, 10))
+            ttk.Label(table, text=pad.name if pad else "no pad").grid(row=index, column=1, sticky="w", padx=(0, 10))
+            ttk.Combobox(table, textvariable=variable, values=[SWITCH_STATES[c] for c in choices], width=7,
+                         state="readonly" if pad else "disabled").grid(row=index, column=2, sticky="w", padx=(0, 10))
+            for column, value in ((3, cross), (4, bar)):
+                ttk.Label(table, text="—" if value is None else f"{value:.3g}").grid(row=index, column=column,
+                                                                                     sticky="e", padx=(0, 10))
+            self.states[name] = (variable, choices)
+        quick = ttk.Frame(self.body)
+        quick.grid(row=self.row, column=0, columnspan=2, sticky="ew", pady=(4, 6))
+        self.row += 1
+        for text, state in (("All cross", "cross"), ("All bar", "bar"), ("All 0 V", "off"), ("All keep", "keep")):
+            ttk.Button(quick, text=text, command=lambda state=state: self.set_all(state)).pack(
+                side="left", expand=True, fill="x", padx=(0, 3))
+
+        names = [name for name, pad, _ in self.rows if pad]
+        self.step_switch = self.add_combo("Step switch", "step", "none", ["none"] + names)[0]
+        self.step_to = self.add_combo("Step to", "step_to", "toggle", ["toggle", "cross", "bar", "0 V"])[0]
+        self.step_delay = self.add_entry("Step time (µs)", "delay", self.delay_us)[0]
+
+    @staticmethod
+    def _initial(pad, cross, bar) -> str:
+        if pad is None:
+            return "keep"
+        waveform = pad.waveform
+        if waveform.kind == "off":
+            return "off"
+        if waveform.kind not in ("constant", "step"):
+            return "keep"
+        for state, value in (("cross", cross), ("bar", bar)):
+            if value is not None and abs(waveform.value - value) < 1e-9:
+                return state
+        return "keep"
+
+    def state(self, name) -> str:
+        label = self.states[name][0].get()
+        return next(key for key, text in SWITCH_STATES.items() if text == label)
+
+    def set_all(self, state):
+        for variable, choices in self.states.values():
+            if state in choices:
+                variable.set(SWITCH_STATES[state])
+
+    def fill_routes(self, raise_errors=False) -> bool:
+        try:
+            routes = parse_routes(self.routes.get())
+            if not routes:
+                raise ValueError("Write one or more lightpaths, e.g. 1>4, 3>2")
+            prefer = {name: self.state(name) != "bar" for name in self.states}
+            states = route_states(routes, prefer)
+        except ValueError as exc:
+            if raise_errors:
+                raise
+            messagebox.showerror("Lightpaths", str(exc), parent=self)
+            return False
+        missing = []
+        for name, crossed in states.items():
+            state = "cross" if crossed else "bar"
+            variable, choices = self.states[name]
+            if state in choices:
+                variable.set(SWITCH_STATES[state])
+            else:
+                missing.append(f"{name} ({state})")
+        text = "Paths use " + ", ".join(f"{n} {'cross' if c else 'bar'}" for n, c in states.items())
+        if missing:
+            text += ". No pad or calibrated voltage for " + ", ".join(missing) + ": set them by hand."
+        self.route_note.configure(text=text)
+        self._filled = self.routes.get().strip()
+        return True
+
+    def collect(self):
+        routes = self.routes.get().strip()
+        if routes and routes != self._filled:
+            self.fill_routes(raise_errors=True)
+        voltages = {}
+        for name, pad, model in self.rows:
+            state = self.state(name)
+            if pad is not None and state != "keep":
+                voltages[name] = (pad, state, model.state_voltage(state) if model else 0.0)
+        waveforms = {pad.name: Waveform() if state == "off" else Waveform("constant", volts)
+                     for pad, state, volts in voltages.values()}
+        summary = []
+        step = self.step_switch.get()
+        if step and step != "none":
+            if step not in voltages:
+                raise ValueError(f"Choose cross, bar or 0 V for {step} before stepping it")
+            pad, state, volts = voltages[step]
+            target = self.step_to.get()
+            target = {"0 V": "off"}.get(target, target)
+            if target == "toggle":
+                target = "cross" if state == "bar" else "bar"
+            model = next(m for n, _, m in self.rows if n == step)
+            high = model.state_voltage(target) if model else (0.0 if target == "off" else None)
+            if high is None:
+                raise ValueError(f"{step} has no calibrated {target} voltage")
+            if target == state:
+                raise ValueError(f"{step} is already {SWITCH_STATES[state]}: step it to another state")
+            delay = _number(self.step_delay, "Step time") * 1e-6
+            waveforms[pad.name] = Waveform("step", volts, high, delay_s=delay)
+            waveforms[pad.name].validate(pad.name)
+            summary.append(f"{step} steps {SWITCH_STATES[state]} → {SWITCH_STATES[target]} "
+                           f"({volts:g} → {high:g} V) at {delay * 1e6:g} µs")
+        inputs = None
+        if routes and self.light_inputs.get():
+            lit = {source for source, _ in parse_routes(routes)}
+            inputs = ", ".join("0" if row in lit else "off" for row in range(6))
+        held = [f"{name} {SWITCH_STATES[state]}" for name, (_, state, _) in voltages.items() if name != step]
+        summary.insert(0, f"{len(held)} switches held" + (": " + ", ".join(held) if len(held) <= 6 else ""))
+        self.result = (waveforms, inputs, "; ".join(summary))
         return {}
 
 

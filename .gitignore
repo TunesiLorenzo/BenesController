@@ -27,3 +27,5 @@ Thumbs.db
 
 #folders
 Results/
+# Local measurement data (kept on disk, not in git)
+/benes/ThermalData/

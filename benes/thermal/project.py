@@ -35,6 +35,18 @@ DEFAULT_SETTINGS = {
     "handle_margin_um": 1000.0,
     "mount_h": 1e5,
     "trench_depth_um": 0.0,
+    # Phase-only optical model of the network, driven by the MZI arm temperatures.
+    "optical_enabled": False,
+    "optical_inputs_dbm": "0, off, off, off, off, off",
+    "optical_calibration": "",
+    "optical_x_pi_mw": 25.0,
+    "optical_loss_db": 0.0,
+    "optical_extinction_db": "fitted",
+    "optical_use_phase0": True,
+    # Photodiode head seen by the scope: a single-pole low-pass on the port powers, drawn dashed.
+    "detector_enabled": False,
+    # One value, or the range of an HP 81521B analog output (300 to 1000 Hz with range and head).
+    "detector_bandwidth_hz": "300-1000",
 }
 
 

@@ -345,6 +345,20 @@ class TransientTests(unittest.TestCase):
         self.assertGreater(trace.differential_temperature_c[-1], 0)
         self.assertEqual(len(trace.hot_temperature_c), len(result.times_s))
 
+    def test_arm_gain_turns_a_settled_rise_into_own_heater_power(self):
+        from benes.thermal.optics import equivalent_drive_mw
+
+        probe = ArmProbe("M", np.array(((0.0, 2.0), (100.0, 2.0))), np.array(((0.0, 30.0), (100.0, 30.0))))
+        bounds = network_domain(self.solutions, (probe,), 20.0)
+        grid = build_thermal_grid(self.layout, self.layers, MATERIAL_PRESETS["Silicon dioxide"], bounds, 2.0)
+        result = simulate_network(grid, self.solutions, self.circuit(Waveform("constant", 1.0)), 8e-6, 4e-6,
+                                  substrate_h_w_m2k=7e5, probes=(probe,), start_steady=True,
+                                  probe_heaters={"M": "H1"})
+        gain = result.arm_gain_k_per_w["M"]
+        self.assertGreater(gain, 0)
+        drive = equivalent_drive_mw(result.arm_traces["M"].differential_temperature_c, gain)
+        np.testing.assert_allclose(drive, result.heater_power_w[0] * 1e3, rtol=1e-6)
+
 
 class HandleTests(TransientTests):
     """The silicon handle as graded sublayers under the top sheet."""
@@ -452,6 +466,45 @@ class PadDialogTests(unittest.TestCase):
             kind_combo.set("Ground")
             dialog.accept()
             self.assertEqual(dialog.pad.kind, "Ground")
+        finally:
+            root.destroy()
+
+
+class SwitchStateDialogTests(unittest.TestCase):
+    def test_route_and_step_set_the_pad_waveforms(self):
+        import tkinter as tk
+
+        from benes.core.network import BenesNetwork
+        from benes.thermal.gui import SwitchStateDialog
+        from benes.thermal.optics import MziPhase, route_states
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"no display: {exc}")
+        root.withdraw()
+        try:
+            names = list(BenesNetwork().switches)
+            rows = [(name, Pad(f"V{i}", "Drive", 0.0, 0.0), MziPhase(cross_voltage_v=0.1 * i, bar_voltage_v=2 + 0.1 * i))
+                    for i, name in enumerate(names, start=1)]
+            dialog = SwitchStateDialog(root, rows, "50")
+            dialog.set_all("cross")
+            dialog.routes.set("1>4")
+            path = route_states([(0, 3)])
+            stepped = next(name for name in names if name not in path)
+            dialog.step_switch.set(stepped)
+            dialog.accept()
+            waveforms, inputs, _ = dialog.result
+            self.assertEqual(inputs, "0, off, off, off, off, off")
+            for i, name in enumerate(names, start=1):
+                waveform = waveforms[f"V{i}"]
+                if name == stepped:
+                    self.assertEqual((waveform.kind, waveform.value, waveform.high),
+                                     ("step", 0.1 * i, 2 + 0.1 * i))
+                    self.assertAlmostEqual(waveform.delay_s, 50e-6)
+                else:
+                    expected = 0.1 * i if path.get(name, True) else 2 + 0.1 * i
+                    self.assertEqual((waveform.kind, waveform.value), ("constant", expected))
         finally:
             root.destroy()
 

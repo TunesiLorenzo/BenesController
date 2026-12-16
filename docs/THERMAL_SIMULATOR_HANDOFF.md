@@ -44,8 +44,40 @@ without the earlier conversation.
   - the handle frames in the export.
 - **Solver:** MMD sparse ordering. With the handle, the full box takes
   about 15 s to factorise, then about 0.23 s per step.
+- **Optical outputs** (`benes/thermal/optics.py`, GUI section 7 and the
+  Optical tab): a phase-only model of the Beneš network.
+  - **Phase:** φ = phase0 + π·x/x_π, where 0 is cross and π is bar. x is
+    the hot − cold arm rise divided by the MZI's own steady arm gain. This
+    is the own-heater mW that would give the same rise, so crosstalk is
+    included.
+  - **Fits:** x_π, phase0 and ER come from `mzi_calibration.json`. Fits of
+    bar-bright probes are shifted by π.
+  - **Extinction:** the ER is a lossless leak, made by one coupler that is
+    off 50:50.
+  - **Inputs:** each input is an incoherent laser.
+  - **Probes:** a probe is added automatically for every MZI whose heater
+    is simulated.
+  - **Calibration data:** the cold fits are in
+    `benes/ThermalData/mzi_cold_calibrations` (untracked); use the
+    20261203 run. On the cold runs, x_π (22.7–28 mW) and phase0 (±0.1 rad)
+    repeat well from Oct to Dec.
+- **Optical powers:** always in dBm. The extinction ratio can be set to
+  `fitted` (each MZI's sweep max/min) or a number of dB for all MZIs.
+- **Live switching** (`benes/thermal/live.py`, `live_gui.py`; "Live
+  switching (continuous)..." in section 7):
+  - **Build step:** integrates one step response per heater on the full
+    grid, handle included, using time steps that double from 0.25 µs until
+    settled. The result is cached until the model changes.
+  - **Running:** the window replays toggles by superposing those responses,
+    so it costs nothing per frame. The circuit is re-solved at every
+    toggle.
+  - **Pad voltages:** solo (calibrated one MZI at a time, as the
+    controller; the shared grounds then pull the phases off target) or
+    compensated (all pads solved together).
+  - **Matches the full transient solver** within 2% (tests).
 - **Tests:** `python -m pytest tests/test_thermal_simulator.py
-  tests/test_thermal_coupling.py` (52 pass).
+  tests/test_thermal_optics.py tests/test_thermal_live.py
+  tests/test_thermal_coupling.py`.
 
 ## Model results so far
 

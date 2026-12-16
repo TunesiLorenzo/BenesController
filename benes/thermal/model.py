@@ -1164,6 +1164,52 @@ def _sampling_row(grid: ThermalGrid, points: np.ndarray) -> np.ndarray:
     return row
 
 
+def _bilinear(grid: _UniformGrid, points: np.ndarray, weights: np.ndarray):
+    """(flat cell indices, weights) spreading each point's weight bilinearly over the grid."""
+    ny, nx = grid.shape
+    fx = np.clip((points[:, 0] - grid.x[0]) / grid.step, 0, nx - 1)
+    fy = np.clip((points[:, 1] - grid.y[0]) / grid.step, 0, ny - 1)
+    ix0, iy0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
+    ix1, iy1 = np.minimum(ix0 + 1, nx - 1), np.minimum(iy0 + 1, ny - 1)
+    tx, ty = fx - ix0, fy - iy0
+    cells = np.concatenate([iy0 * nx + ix0, iy0 * nx + ix1, iy1 * nx + ix0, iy1 * nx + ix1])
+    share = np.concatenate([(1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty])
+    return cells, share * np.tile(weights, 4)
+
+
+def _inside(grid: _UniformGrid, points: np.ndarray) -> np.ndarray:
+    xmin, xmax, ymin, ymax = grid.extent
+    return (points[:, 0] >= xmin) & (points[:, 0] <= xmax) & (points[:, 1] >= ymin) & (points[:, 1] <= ymax)
+
+
+def line_integral_row(grid: ThermalGrid, points: np.ndarray, handle: HandleGrid | None = None, step: float = 1.0):
+    """Sparse (1 x nodes) row giving the integral of the rise along a polyline, in K x GDS units.
+
+    Inside the top-sheet box the sheet temperature is used; outside it, the top of the handle
+    (the oxide there follows the handle on the slow time scales that reach it); outside both,
+    the ambient (no rise).
+    """
+    import scipy.sparse as sp
+
+    points = np.asarray(points, dtype=float)
+    segments = np.diff(points, axis=0)
+    lengths = np.hypot(*segments.T)
+    pieces = np.maximum(1, np.ceil(lengths / step).astype(int))
+    starts = np.repeat(points[:-1], pieces, axis=0)
+    fraction = np.concatenate([(np.arange(n) + 0.5) / n for n in pieces])
+    middles = starts + np.repeat(segments, pieces, axis=0) * fraction[:, None]
+    weights = np.repeat(lengths / pieces, pieces)
+    count = grid.shape[0] * grid.shape[1]
+    total = count + (handle.cells if handle is not None else 0)
+    top = _inside(grid, middles)
+    cells, values = _bilinear(grid, middles[top], weights[top])
+    if handle is not None:
+        under = ~top & _inside(handle, middles)
+        more_cells, more_values = _bilinear(handle, middles[under], weights[under])
+        cells, values = np.concatenate([cells, count + more_cells]), np.concatenate([values, more_values])
+    return sp.csr_matrix((values, (np.zeros(len(cells), dtype=int), cells)), shape=(1, total))
+
+
 # ---------------------------------------------------------------------------
 # Transient simulation
 # ---------------------------------------------------------------------------
@@ -1187,6 +1233,10 @@ class NetworkResult:
     temperature_voltages: dict[str, float]
     steady_matrix: np.ndarray | None     # K per W: heater j mean rise for 1 W in heater k
     handle_frames: np.ndarray | None = None   # (frames, ny, nx) top handle sublayer, C; None without a handle
+    # Steady hot - cold arm rise of each probe per W of its own heater (probes given ``probe_heaters``).
+    arm_gain_k_per_w: dict[str, float] = field(default_factory=dict)
+    # Integral of the temperature rise along each waveguide route given ``routes``, K um, (times,).
+    route_integrals_k_um: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def peak_temperature_c(self) -> float:
@@ -1258,6 +1308,8 @@ def simulate_network(
     max_steps: int = 50_000,
     live: Callable[[float, np.ndarray], None] | None = None,
     handle: HandleGrid | None = None,
+    probe_heaters: Mapping[str, str] | None = None,
+    routes: Mapping[str, np.ndarray] | None = None,
 ) -> NetworkResult:
     """Implicit-Euler transient with every channel following its own waveform.
 
@@ -1266,6 +1318,13 @@ def simulate_network(
 
     ``handle``, if given, puts the silicon handle under the top sheet (see ``thermal_system``):
     ``substrate_h`` is then the oxide between them, and the handle's slow heating feeds back.
+
+    ``routes`` maps a name to a waveguide centre line; ``route_integrals_k_um`` then holds the
+    integral of the rise along each (see ``line_integral_row``), for its thermal phase.
+
+    ``probe_heaters`` maps a probe name to the heater on its hot arm; each such probe gets its
+    steady self-gain (hot - cold rise per W of that heater) in ``arm_gain_k_per_w``, the scale
+    that turns its arm temperature into an equivalent heater power for the optical model.
 
     ``temperature`` channels are open loop: at t = 0 their voltage is chosen so that,
     in steady state with every other channel at its t = 0 voltage, the controlled
@@ -1296,7 +1355,20 @@ def simulate_network(
     sensor = source.T.tocsr()                                # weights sum to 1 per heater
     channels = circuit.channels
     kinds = [pad.waveform.kind for pad in channels]
-    needs_steady = start_steady or "temperature" in kinds
+    probe_rows = []
+    for probe in probes:
+        probe_rows.append(_sampling_row(grid, probe.hot_points))
+        probe_rows.append(_sampling_row(grid, probe.cold_points))
+    probe_matrix = sp.csr_matrix(np.vstack(probe_rows)) if probe_rows else None
+    if probe_matrix is not None and total > count:
+        probe_matrix = sp.hstack([probe_matrix, sp.csr_matrix((probe_matrix.shape[0], total - count))]).tocsr()
+    route_names = list(routes or {})
+    route_matrix = sp.vstack([line_integral_row(grid, routes[name], handle) for name in route_names]).tocsr() \
+        if route_names else None
+    heater_index = {s.heater.name: k for k, s in enumerate(solutions)}
+    gain_pairs = [(i, probe.name, heater_index[(probe_heaters or {})[probe.name]])
+                  for i, probe in enumerate(probes) if (probe_heaters or {}).get(probe.name) in heater_index]
+    needs_steady = start_steady or "temperature" in kinds or bool(gain_pairs)
 
     steady_matrix = None
     steady_solve = None
@@ -1308,6 +1380,10 @@ def simulate_network(
         responses = np.column_stack([steady_solve(source[:, k].toarray().ravel())
                                      for k in range(source.shape[1])]) if source.shape[1] else np.zeros((total, 0))
         steady_matrix = np.asarray(sensor @ responses)
+    arm_gain = {}
+    for i, name, k in gain_pairs:
+        values = probe_matrix @ responses[:, k]
+        arm_gain[name] = float(values[2 * i] - values[2 * i + 1])
 
     def channel_voltages(t: float, fixed: dict[int, float]) -> np.ndarray:
         u = np.array([float(pad.waveform.voltage(t)) for pad in channels])
@@ -1332,14 +1408,8 @@ def simulate_network(
     heater_t = np.zeros((len(solutions), steps + 1))
     heater_p = np.zeros_like(heater_t)
     channel_v = np.zeros((len(channels), steps + 1))
-    probe_rows = []
-    for probe in probes:
-        probe_rows.append(_sampling_row(grid, probe.hot_points))
-        probe_rows.append(_sampling_row(grid, probe.cold_points))
-    probe_matrix = sp.csr_matrix(np.vstack(probe_rows)) if probe_rows else None
-    if probe_matrix is not None and total > count:
-        probe_matrix = sp.hstack([probe_matrix, sp.csr_matrix((probe_matrix.shape[0], total - count))]).tocsr()
     probe_values = np.zeros((len(probe_rows), steps + 1))
+    route_values = np.zeros((len(route_names), steps + 1))
 
     u0 = channel_voltages(0.0, fixed)
     p0 = circuit.heater_powers(u0)
@@ -1354,6 +1424,8 @@ def simulate_network(
         channel_v[:, n] = u
         if probe_matrix is not None:
             probe_values[:, n] = probe_matrix @ rise + ambient_c
+        if route_matrix is not None:
+            route_values[:, n] = route_matrix @ rise
         if n in wanted:
             frames.append((rise[:count].reshape(grid.shape) + ambient_c).astype(np.float32))
             frame_times.append(n * dt)
@@ -1382,7 +1454,8 @@ def simulate_network(
     return NetworkResult(times, list(circuit.heater_names), heater_t, heater_p, list(circuit.channel_names),
                          channel_v, np.asarray(frame_times), np.asarray(frames), ambient_c, traces,
                          temperature_voltages, steady_matrix,
-                         np.asarray(handle_frames) if handle is not None else None)
+                         np.asarray(handle_frames) if handle is not None else None, arm_gain,
+                         {name: route_values[i] for i, name in enumerate(route_names)})
 
 
 def _solve_temperature_targets(circuit: CircuitNetwork, steady: np.ndarray, u: np.ndarray,

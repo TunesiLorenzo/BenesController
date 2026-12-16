@@ -188,7 +188,7 @@
       "y": -1790.6879,
       "waveform": {
         "kind": "constant",
-        "value": 2.0,
+        "value": 2.26,
         "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
@@ -202,12 +202,12 @@
       "x": 2474.2777,
       "y": -1793.0384,
       "waveform": {
-        "kind": "step",
+        "kind": "off",
         "value": 0.0,
-        "high": 2.0,
+        "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
-        "delay_s": 0.001
+        "delay_s": 0.0
       },
       "heater": "H2"
     },
@@ -217,12 +217,12 @@
       "x": 2516.5868,
       "y": -1793.0384,
       "waveform": {
-        "kind": "off",
-        "value": 0.0,
-        "high": 0.0,
+        "kind": "step",
+        "value": 3.33,
+        "high": 2.32,
         "period_s": 0.001,
         "duty": 0.5,
-        "delay_s": 0.0
+        "delay_s": 0.005
       },
       "heater": "H3"
     },
@@ -292,8 +292,8 @@
       "x": 1491.7659,
       "y": -1748.3787,
       "waveform": {
-        "kind": "off",
-        "value": 0.0,
+        "kind": "constant",
+        "value": 2.38,
         "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
@@ -382,8 +382,8 @@
       "x": 624.42883,
       "y": -1727.2242,
       "waveform": {
-        "kind": "off",
-        "value": 0.0,
+        "kind": "constant",
+        "value": 2.45,
         "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
@@ -584,13 +584,13 @@
     }
   ],
   "settings": {
-    "thermal_grid_um": "1.5",
+    "thermal_grid_um": "20",
     "margin_um": "20.0",
     "electrical_grid_um": "auto",
     "contact_um": "3.0",
-    "total_us": "2000.0",
-    "step_us": "1.0",
-    "ambient_c": "20.0",
+    "total_us": "20000",
+    "step_us": "100",
+    "ambient_c": "23.5",
     "substrate_h": "311000.0",
     "frames": "101",
     "start_steady": false,
@@ -604,7 +604,14 @@
     "handle_grid_um": "20.0",
     "handle_margin_um": "1000.0",
     "mount_h": "100000.0",
-    "trench_depth_um": "500.0"
+    "trench_depth_um": "500.0",
+    "optical_enabled": true,
+    "optical_inputs_dbm": "0, off, off, off, off, off",
+    "optical_extinction_db": "fitted",
+    "optical_calibration": "C:/Users/tunes/Desktop/Python/BenesController/benes/ThermalData/mzi_cold_calibrations",
+    "optical_x_pi_mw": "25.0",
+    "optical_loss_db": "0.0",
+    "optical_use_phase0": true
   },
   "probes": [
     "S1.1",
