@@ -239,6 +239,31 @@ def load_calibration(root: Path) -> dict[str, MziPhase]:
     return found
 
 
+def calibration_to_dict(fits: Mapping[str, MziPhase]) -> dict:
+    """Compact JSON form of the per-MZI fits, for embedding in a simulator setup."""
+    return {name: {"x_pi_mw": fit.x_pi_mw, "phase0_rad": fit.phase0_rad, "extinction_db": fit.extinction_db,
+                   "source": fit.source, "cross_voltage_v": fit.cross_voltage_v, "bar_voltage_v": fit.bar_voltage_v}
+            for name, fit in sorted(fits.items())}
+
+
+def calibration_from_dict(data) -> dict[str, MziPhase]:
+    """Inverse of :func:`calibration_to_dict`; entries without a positive finite x_pi are skipped."""
+    fits = {}
+    for name, item in (data or {}).items():
+        if not isinstance(item, dict):
+            continue
+        x_pi, phase0 = item.get("x_pi_mw"), item.get("phase0_rad", 0.0)
+        if not (isinstance(x_pi, (int, float)) and math.isfinite(x_pi) and x_pi > 0
+                and isinstance(phase0, (int, float)) and math.isfinite(phase0)):
+            continue
+        extinction = item.get("extinction_db")
+        fits[str(name)] = MziPhase(float(x_pi), float(phase0),
+                                   float(extinction) if isinstance(extinction, (int, float)) else None,
+                                   str(item.get("source", "setup")), _volts(item.get("cross_voltage_v")),
+                                   _volts(item.get("bar_voltage_v")))
+    return fits
+
+
 def _volts(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
 

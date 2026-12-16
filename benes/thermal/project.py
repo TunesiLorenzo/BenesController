@@ -77,6 +77,9 @@ class Project:
     settings: dict = field(default_factory=lambda: dict(DEFAULT_SETTINGS))
     probes: list[str] = field(default_factory=list)
     handle: Material = DEFAULT_HANDLE
+    # MZI calibration fits embedded in the setup (optics.calibration_to_dict form), so the
+    # setup runs without the calibration folder.
+    calibration: dict = field(default_factory=dict)
 
     def node_names(self) -> list[str]:
         nodes = [pad.name for pad in self.pads]
@@ -109,6 +112,8 @@ class Project:
             "probes": list(self.probes),
             "handle": self.handle.to_dict(),
         }
+        if self.calibration:
+            data["calibration"] = self.calibration
         return json.dumps(data, indent=2)
 
     @classmethod
@@ -130,4 +135,5 @@ class Project:
             [Resistor.from_dict(r) for r in data.get("resistors", [])],
             settings, list(data.get("probes", [])),
             Material.from_dict(data["handle"]) if data.get("handle") else DEFAULT_HANDLE,
+            dict(data.get("calibration") or {}),
         )

@@ -437,6 +437,26 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(dataclasses.asdict(again.background), dataclasses.asdict(project.background))
         self.assertEqual(again.handle, project.handle)
 
+    def test_embedded_calibration_round_trip(self):
+        from benes.thermal.optics import MziPhase, calibration_from_dict, calibration_to_dict
+
+        fits = {"S1.1": MziPhase(24.9, -0.04, 28.1, "run_a", 0.51, 2.26), "S5.3": MziPhase(23.7, 0.2, None, "run_b")}
+        project = Project("chip.gds", "TOP", strip_layers(), calibration=calibration_to_dict(fits))
+        again = Project.from_json(project.to_json())
+        self.assertEqual(calibration_from_dict(again.calibration), fits)
+        self.assertNotIn('"calibration"', Project("chip.gds", "TOP", strip_layers()).to_json())
+
+    def test_shipped_setup_embeds_every_mzi_calibration(self):
+        from benes.core.network import BenesNetwork
+        from benes.thermal.optics import calibration_from_dict
+
+        setup = Path(__file__).resolve().parents[1] / "benes" / "thermal_setup.json"
+        fits = calibration_from_dict(Project.from_json(setup.read_text(encoding="utf-8")).calibration)
+        self.assertEqual(set(fits), set(BenesNetwork().switches))
+        for fit in fits.values():
+            self.assertIsNotNone(fit.cross_voltage_v)
+            self.assertIsNotNone(fit.bar_voltage_v)
+
     def test_handle_round_trip(self):
         project = Project("chip.gds", "TOP", strip_layers(),
                           handle=dataclasses.replace(DEFAULT_HANDLE, thickness_um=500.0))

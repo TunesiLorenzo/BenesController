@@ -58,6 +58,7 @@ from benes.thermal.optics import (DEFAULT_EXTINCTION_DB, MziPhase, OpticalResult
                                   mw_to_dbm, optical_outputs)
 from benes.thermal.optics import parse_input_dbm as _parse_inputs
 from benes.thermal.optics import parse_routes, route_states
+from benes.thermal.optics import calibration_from_dict, calibration_to_dict
 from benes.thermal.project import DEFAULT_SETTINGS, Project, default_setting, key_text
 
 # Notebook tabs that are not yet mapped have a 1x1 px canvas; constrained layout
@@ -588,6 +589,7 @@ class ThermalSimulatorApp(tk.Tk):
     def save_setup_path(self, path: Path):
         self.project.settings = self._settings_dict(validate=False)
         self.project.probes = list(self.probe_tree.selection())
+        self.project.calibration = calibration_to_dict(self.calibration)
         path.write_text(self.project.to_json(), encoding="utf-8")
         self._set_status(f"Saved {path}")
 
@@ -743,27 +745,39 @@ class ThermalSimulatorApp(tk.Tk):
             self.load_calibration_path(folder)
 
     def load_calibration_path(self, text, quiet=False) -> bool:
+        """Load fits from a calibration folder; without one (or when it is missing on this PC),
+        fall back to the fits embedded in the setup."""
         path = self._calibration_path(text)
         found = load_calibration(path) if path is not None and path.exists() else {}
         if path is not None and not found and not quiet:
             messagebox.showerror("No calibration", f"No trusted mzi_calibration.json fit (x in mW) under {path}",
                                  parent=self)
             return False
-        self.calibration = found
+        embedded = calibration_from_dict(self.project.calibration) if not found else {}
+        self.calibration = found or embedded
+        if found:
+            self.project.calibration = calibration_to_dict(found)
         if path is None or found:
             self.optical_calibration.set(str(text))
-        self._show_calibration(path is not None and not found)
-        return bool(found)
+        self._show_calibration(path is not None and not found, embedded=bool(embedded))
+        return bool(self.calibration)
 
     def clear_calibration(self):
         self.calibration = {}
+        self.project.calibration = {}
         self.optical_calibration.set("")
         self._show_calibration()
 
-    def _show_calibration(self, missing=False):
+    def _show_calibration(self, missing=False, embedded=False):
         if not hasattr(self, "calibration_label"):
             return
-        if missing:
+        if embedded:
+            x_pi = [fit.x_pi_mw for fit in self.calibration.values()]
+            sources = sorted({fit.source for fit in self.calibration.values()})
+            where = f"folder {self.optical_calibration.get()} not on this PC; " if missing else ""
+            text = (f"{where}{len(self.calibration)} MZI fits embedded in the setup, x_π {min(x_pi):.1f}–"
+                    f"{max(x_pi):.1f} mW, from " + ", ".join(sources))
+        elif missing:
             text = f"Calibration not found: {self.optical_calibration.get()}. Every MZI uses x_π above, phase 0."
         elif not self.calibration:
             text = "No calibration: every MZI uses x_π above and phase 0 (ideal cross at 0 V)."

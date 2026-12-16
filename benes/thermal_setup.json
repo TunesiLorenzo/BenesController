@@ -599,7 +599,16 @@
     "handle_grid_um": "20.0",
     "handle_margin_um": "1000.0",
     "mount_h": "100000.0",
-    "trench_depth_um": "500.0"
+    "trench_depth_um": "500.0",
+    "optical_enabled": false,
+    "optical_inputs_dbm": "0, off, off, off, off, off",
+    "optical_calibration": "ThermalData/mzi_cold_calibrations",
+    "optical_x_pi_mw": 25.0,
+    "optical_loss_db": 0.0,
+    "optical_extinction_db": "fitted",
+    "optical_use_phase0": true,
+    "detector_enabled": false,
+    "detector_bandwidth_hz": "300-1000"
   },
   "probes": [
     "S1.1",
@@ -622,5 +631,103 @@
     "density": 2329.0,
     "heat_capacity": 700.0,
     "thickness_um": 725.0
+  },
+  "calibration": {
+    "S1.1": {
+      "x_pi_mw": 24.86865513385719,
+      "phase0_rad": -0.04363323129985819,
+      "extinction_db": 28.060000000000002,
+      "source": "20261207_104836_063730_single_S1_1",
+      "cross_voltage_v": 0.51,
+      "bar_voltage_v": 2.26
+    },
+    "S1.2": {
+      "x_pi_mw": 25.27761778550989,
+      "phase0_rad": -0.20071286397934696,
+      "extinction_db": 32.470000000000006,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.79,
+      "bar_voltage_v": 2.42
+    },
+    "S1.3": {
+      "x_pi_mw": 23.995675498084402,
+      "phase0_rad": 0.148352986419518,
+      "extinction_db": 10.989999999999998,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 3.33,
+      "bar_voltage_v": 2.32
+    },
+    "S2.1": {
+      "x_pi_mw": 25.874057149167886,
+      "phase0_rad": 0.16580627893946165,
+      "extinction_db": 26.95,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 3.07,
+      "bar_voltage_v": 2.07
+    },
+    "S2.2": {
+      "x_pi_mw": 24.801906403093103,
+      "phase0_rad": 0.4450589592585539,
+      "extinction_db": 26.66,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 3.03,
+      "bar_voltage_v": 2.06
+    },
+    "S3.1": {
+      "x_pi_mw": 27.49274824260321,
+      "phase0_rad": -0.4101523742186668,
+      "extinction_db": 30.020000000000003,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.85,
+      "bar_voltage_v": 2.38
+    },
+    "S3.2": {
+      "x_pi_mw": 26.783809734097954,
+      "phase0_rad": -0.3490658503988655,
+      "extinction_db": 27.36,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.8,
+      "bar_voltage_v": 2.4
+    },
+    "S4.1": {
+      "x_pi_mw": 25.9028065740794,
+      "phase0_rad": 0.14835298641951766,
+      "extinction_db": 34.900000000000006,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 3.06,
+      "bar_voltage_v": 2.22
+    },
+    "S4.2": {
+      "x_pi_mw": 27.631546945881368,
+      "phase0_rad": -0.17453292519943275,
+      "extinction_db": 31.339999999999996,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.63,
+      "bar_voltage_v": 2.42
+    },
+    "S5.1": {
+      "x_pi_mw": 23.709178547597183,
+      "phase0_rad": -0.47996554429844007,
+      "extinction_db": 19.150000000000006,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.47,
+      "bar_voltage_v": 2.45
+    },
+    "S5.2": {
+      "x_pi_mw": 23.804676632064634,
+      "phase0_rad": 0.19198621771937624,
+      "extinction_db": 30.409999999999997,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 3.2,
+      "bar_voltage_v": 2.28
+    },
+    "S5.3": {
+      "x_pi_mw": 23.72017580007,
+      "phase0_rad": -0.017453292519943098,
+      "extinction_db": 23.83,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.44,
+      "bar_voltage_v": 2.44
+    }
   }
 }
