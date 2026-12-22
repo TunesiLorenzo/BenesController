@@ -105,6 +105,17 @@ class DSOX2022APowerMeterTests(unittest.TestCase):
         self.assertTrue(manager.closed)
         self.assertGreaterEqual(scope.clear_calls, 2)
 
+    def test_short_display_read_does_not_replace_saved_capture_span(self):
+        meter, scope, _manager = self.meter()
+        meter.settings["duration"] = 10.0
+        meter.connect()
+
+        reading = meter.read_current_power(duration_s=0.1)
+
+        self.assertEqual(reading.sample_count, 3)
+        self.assertIn(":TIMebase:RANGe 0.1", scope.writes)
+        self.assertEqual(meter.settings["duration"], 10.0)
+
     def test_auto_discovers_and_persists_the_scope_resource(self):
         meter, _scope, manager = self.meter(resource="AUTO")
         meter.connect()

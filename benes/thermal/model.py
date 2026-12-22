@@ -88,6 +88,13 @@ MATERIAL_PRESETS: dict[str, Material] = {
     "Gold": Material("Gold", 4.1e7, 317.0, 19300.0, 129.0, 0.5),
     "Titanium nitride": Material("Titanium nitride", 2.0e6, 20.0, 5400.0, 545.0, 0.2),
     "Air": Material("Air", 0.0, 0.026, 1.225, 1005.0, 2.0),
+    # Routing metal of the Benes chip: TiW 200 nm under Au 400 nm, at heater level. Thermal
+    # conductivity and heat capacity are thickness-weighted (k t = 12 x 0.2 + 317 x 0.4 um W/m K);
+    # the electrical value is the parallel sheet (TiW 1.65e6 S/m, Au 4.1e7 S/m).
+    "TiW/Au routing": Material("TiW/Au routing", 2.79e7, 215.3, 17700.0, 140.0, 0.6),
+    # Die attach: a silicone thermal paste (k 1-5 W/m K); double-sided tape would be k ~0.2, 50-100 um.
+    "Thermal paste": Material("Thermal paste", 0.0, 2.0, 2500.0, 800.0, 50.0),
+    "Aluminium holder": Material("Aluminium holder", 3.5e7, 237.0, 2700.0, 897.0, 20000.0),
 }
 
 DEFAULT_ROLE_MATERIAL = {
@@ -325,6 +332,11 @@ class HandleGrid(_UniformGrid):
     conductivity: np.ndarray             # (layers, ny, nx) W/(m K)
     volumetric_capacity: np.ndarray      # (layers, ny, nx) J/(m^3 K)
     mount_h: float
+    # Graded lateral grid: cell widths in GDS units (None: every cell is ``step`` wide).
+    dx: np.ndarray | None = None
+    dy: np.ndarray | None = None
+    # Which slab each sublayer belongs to (handle, adhesive, holder ...), for reports.
+    slab: tuple[str, ...] = ()
 
     @property
     def layers(self) -> int:
@@ -333,6 +345,47 @@ class HandleGrid(_UniformGrid):
     @property
     def cells(self) -> int:
         return self.layers * len(self.x) * len(self.y)
+
+    @property
+    def widths(self) -> tuple[np.ndarray, np.ndarray]:
+        """Cell widths along x and y, GDS units."""
+        if self.dx is None:
+            return np.full(len(self.x), self.step), np.full(len(self.y), self.step)
+        return self.dx, self.dy
+
+    @property
+    def origin(self) -> Point:
+        wx, wy = self.widths
+        return float(self.x[0] - wx[0] / 2), float(self.y[0] - wy[0] / 2)
+
+    @property
+    def extent(self) -> tuple[float, float, float, float]:
+        wx, wy = self.widths
+        return (float(self.x[0] - wx[0] / 2), float(self.x[-1] + wx[-1] / 2),
+                float(self.y[0] - wy[0] / 2), float(self.y[-1] + wy[-1] / 2))
+
+    def cell_index(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self.dx is None:
+            return super().cell_index(x, y)
+        x0, y0 = self.origin
+        ex = np.concatenate(([x0], x0 + np.cumsum(self.dx)))
+        ey = np.concatenate(([y0], y0 + np.cumsum(self.dy)))
+        ix = np.searchsorted(ex, np.asarray(x), side="right") - 1
+        iy = np.searchsorted(ey, np.asarray(y), side="right") - 1
+        ix[(np.asarray(x) < ex[0]) | (np.asarray(x) >= ex[-1])] = -1
+        iy[(np.asarray(y) < ey[0]) | (np.asarray(y) >= ey[-1])] = -1
+        return iy.astype(np.int64), ix.astype(np.int64)
+
+    def uniform_index(self, step: float | None = None) -> tuple[np.ndarray, np.ndarray, tuple]:
+        """(row, column) index maps that resample a (ny, nx) map on a uniform display grid, and its extent."""
+        x0, x1, y0, y1 = self.extent
+        if self.dx is None:
+            return np.arange(len(self.y))[:, None], np.arange(len(self.x))[None, :], (x0, x1, y0, y1)
+        step = step or float(max(self.dx.min() * 2, max(x1 - x0, y1 - y0) / 600))
+        xs = np.arange(x0 + step / 2, x1, step)
+        ys = np.arange(y0 + step / 2, y1, step)
+        iy, ix = self.cell_index(np.repeat(xs[None, :], len(ys), 0), np.repeat(ys[:, None], len(xs), 1))
+        return np.clip(iy, 0, len(self.y) - 1), np.clip(ix, 0, len(self.x) - 1), (x0, x1, y0, y1)
 
 
 DEFAULT_HANDLE = Material("Silicon handle", 1e-4, 148.0, 2329.0, 700.0, 725.0)
@@ -358,6 +411,66 @@ def handle_layer_thicknesses(total_um: float, first_um: float = 5.0, ratio: floa
     return layers
 
 
+def graded_axis(core_lo: float, core_hi: float, step: float, outer_lo: float, outer_hi: float,
+                growth: float, stops: Sequence[float] = ()) -> tuple[np.ndarray, np.ndarray]:
+    """Cell centres and widths: uniform ``step`` cells over the core, growing by ``growth`` outward.
+
+    The core is rounded to whole cells (never past the outer bounds); each side then grows
+    geometrically until it reaches the outer bound. A cell edge lands exactly on every value in
+    ``stops`` (the die edges) and on the outer bounds; a sliver left before one of them is merged
+    into its neighbour.
+    """
+    if growth < 1:
+        raise ValueError("The handle grid growth must be at least 1")
+    if not outer_lo <= core_lo < core_hi <= outer_hi:
+        raise ValueError("The handle core must lie inside the outer bounds")
+    centre = 0.5 * (core_lo + core_hi)
+    count = max(1, int(np.ceil((core_hi - core_lo) / step - 1e-9)))
+    while count > 1 and (centre - count * step / 2 < outer_lo - 1e-9 or centre + count * step / 2 > outer_hi + 1e-9):
+        count -= 1
+    core_lo, core_hi = centre - count * step / 2, centre + count * step / 2
+
+    def side(span, marks):
+        """Widths going outward over ``span``, with an edge on every mark (distances from the core)."""
+        targets = sorted({m for m in marks if 1e-9 < m < span - 1e-9} | {span})
+        widths, width, covered = [], step, 0.0
+        for target in targets:
+            while covered < target - 1e-9:
+                width = width * growth
+                widths.append(min(width, target - covered))
+                covered += widths[-1]
+            if len(widths) > 1 and widths[-1] < 0.5 * widths[-2]:
+                sliver = widths.pop()
+                widths[-1] += sliver
+            width = max(width, widths[-1]) if widths else width
+        return widths
+
+    left = side(max(0.0, core_lo - outer_lo), [core_lo - m for m in stops])[::-1]
+    right = side(max(0.0, outer_hi - core_hi), [m - core_hi for m in stops])
+    widths = np.array(left + [step] * count + right, dtype=float)
+    edges = (core_lo - sum(left)) + np.concatenate(([0.0], np.cumsum(widths)))
+    return 0.5 * (edges[:-1] + edges[1:]), widths
+
+
+@dataclass(frozen=True)
+class Slab:
+    """A layer under the handle (die attach, holder ...). ``die_only`` slabs are air outside the die."""
+
+    material: Material
+    die_only: bool = False
+    first_layer_um: float | None = None     # thinnest sublayer; None = one sublayer for the whole slab
+
+    def to_dict(self) -> dict:
+        return {"material": self.material.to_dict(), "die_only": self.die_only,
+                "first_layer_um": self.first_layer_um}
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "Slab":
+        first = data.get("first_layer_um")
+        return cls(Material.from_dict(data["material"]), bool(data.get("die_only", False)),
+                   None if first in (None, "") else float(first))
+
+
 def build_handle_grid(
     layout: LayoutGeometry,
     layers: Mapping[LayerKey, LayerSetting],
@@ -369,46 +482,118 @@ def build_handle_grid(
     mount_h: float = 1e5,
     first_layer_um: float = 5.0,
     max_cells: int = 400_000,
+    die_bounds: Sequence[float] | None = None,
+    slabs: Sequence[Slab] = (),
+    outer_margin_um: float = 0.0,
+    growth: float = 1.3,
 ) -> HandleGrid:
-    """The handle under ``top_bounds`` plus ``margin_um`` on every side.
+    """The handle under ``top_bounds`` plus ``margin_um`` on every side, and the slabs below it.
 
     Trench layers cut ``trench_depth_um`` into the handle (measured from its top); a
     sublayer the trench only partly crosses gets the matching fraction of the trench material.
+
+    With ``die_bounds`` (GDS units) the lateral grid is graded: ``grid_um`` cells over the
+    heaters plus margin, growing by ``growth`` out to the die edge, and on to ``outer_margin_um``
+    beyond it when a slab (the holder) is wider than the die. Outside the die the handle and
+    the ``die_only`` slabs are air. ``mount_h`` joins the bottom of the last sublayer to the
+    fixed-temperature sink (the ambient, or the regulated Peltier face under a holder).
     """
 
     handle.validate()
     for name, value in (("Handle grid", grid_um), ("Handle margin", margin_um),
-                        ("Trench depth", trench_depth_um), ("Mount h", mount_h)):
+                        ("Trench depth", trench_depth_um), ("Mount h", mount_h), ("Outer margin", outer_margin_um)):
         if not np.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be zero or positive")
     if grid_um <= 0:
         raise ValueError("Handle grid must be positive")
     step, margin = layout.um(grid_um), layout.um(margin_um)
     x0, y0, x1, y1 = map(float, top_bounds)
-    bounds = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
-    ny, nx = thermal_grid_shape(bounds, step)
-    dz_um = np.array(handle_layer_thicknesses(handle.thickness_um, first_layer_um))
+    core = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+    dx = dy = None
+    if die_bounds is None:
+        bounds = core
+        ny, nx = thermal_grid_shape(bounds, step)
+        x = bounds[0] + (np.arange(nx) + 0.5) * step
+        y = bounds[1] + (np.arange(ny) + 0.5) * step
+    else:
+        d0, e0, d1, e1 = map(float, die_bounds)
+        if not (d0 <= x0 and e0 <= y0 and d1 >= x1 and e1 >= y1):
+            raise ValueError("The die outline does not contain the thermal box")
+        outer = layout.um(outer_margin_um) if any(not slab.die_only for slab in slabs) else 0.0
+        core = (max(core[0], d0), max(core[1], e0), min(core[2], d1), min(core[3], e1))
+        x, dx = graded_axis(core[0], core[2], step, d0 - outer, d1 + outer, growth, (d0, d1))
+        y, dy = graded_axis(core[1], core[3], step, e0 - outer, e1 + outer, growth, (e0, e1))
+        ny, nx = len(y), len(x)
+        bounds = (x[0] - dx[0] / 2, y[0] - dy[0] / 2, x[-1] + dx[-1] / 2, y[-1] + dy[-1] / 2)
+    dz_um = list(handle_layer_thicknesses(handle.thickness_um, first_layer_um))
+    names = ["handle"] * len(dz_um)
+    materials = [handle] * len(dz_um)
+    die_only = [True] * len(dz_um)
+    for slab in slabs:
+        slab.material.validate()
+        parts = ([slab.material.thickness_um] if slab.first_layer_um is None
+                 else handle_layer_thicknesses(slab.material.thickness_um, slab.first_layer_um))
+        dz_um += parts
+        names += [slab.material.name] * len(parts)
+        materials += [slab.material] * len(parts)
+        die_only += [slab.die_only] * len(parts)
+    dz_um = np.array(dz_um)
     if ny * nx * len(dz_um) > max_cells:
         raise ValueError(f"The handle would have {ny * nx * len(dz_um):,} cells ({nx} x {ny} x {len(dz_um)} "
                          f"sublayers); use a coarser handle grid or a smaller margin")
     shape = (len(dz_um), ny, nx)
-    conductivity = np.full(shape, handle.thermal_conductivity)
-    capacity = np.full(shape, handle.density * handle.heat_capacity)
+    conductivity = np.empty(shape)
+    capacity = np.empty(shape)
+    for level, material in enumerate(materials):
+        conductivity[level] = material.thermal_conductivity
+        capacity[level] = material.density * material.heat_capacity
+    if die_bounds is not None:
+        air = MATERIAL_PRESETS["Air"]
+        outside = ((x[None, :] < d0) | (x[None, :] > d1) | (y[:, None] < e0) | (y[:, None] > e1))
+        for level in range(len(dz_um)):
+            if die_only[level]:
+                conductivity[level][outside] = air.thermal_conductivity
+                capacity[level][outside] = air.density * air.heat_capacity
+    handle_levels = names.count("handle")
     if trench_depth_um > 0:
-        tops = np.concatenate(([0.0], np.cumsum(dz_um)[:-1]))
-        crossed = np.clip((trench_depth_um - tops) / dz_um, 0.0, 1.0)
+        handle_dz = dz_um[:handle_levels]
+        tops = np.concatenate(([0.0], np.cumsum(handle_dz)[:-1]))
+        crossed = np.clip((trench_depth_um - tops) / handle_dz, 0.0, 1.0)
         for key, setting in layers.items():
             if setting.role != "Trench" or not layout.has_layer(key):
                 continue
-            cover = rasterize_layer(layout.layer(key), bounds[:2], step, (ny, nx), supersample=4)
+            if dx is None:
+                cover = rasterize_layer(layout.layer(key), bounds[:2], step, (ny, nx), supersample=4)
+            else:
+                cover = _rasterize_graded(layout.layer(key), x, y, dx, dy)
             air = setting.material
             for level, fraction in enumerate(crossed):
                 c = cover * fraction
                 conductivity[level] = (1 - c) * conductivity[level] + c * air.thermal_conductivity
                 capacity[level] = (1 - c) * capacity[level] + c * air.density * air.heat_capacity
-    x = bounds[0] + (np.arange(nx) + 0.5) * step
-    y = bounds[1] + (np.arange(ny) + 0.5) * step
-    return HandleGrid(x, y, step, layout.unit_m, dz_um * 1e-6, conductivity, capacity, float(mount_h))
+    return HandleGrid(x, y, step, layout.unit_m, dz_um * 1e-6, conductivity, capacity, float(mount_h),
+                      dx, dy, tuple(names))
+
+
+def _rasterize_graded(layer: LayerGeometry, x, y, dx, dy, samples: int = 4) -> np.ndarray:
+    """Area coverage of a layer on a graded grid, from ``samples``^2 points per cell."""
+    cover = np.zeros((len(y), len(x)))
+    offsets = (np.arange(samples) + 0.5) / samples - 0.5
+    for oy in offsets:
+        for ox in offsets:
+            px = (x + ox * dx)[None, :].repeat(len(y), 0)
+            py = (y + oy * dy)[:, None].repeat(len(x), 1)
+            inside = np.zeros(px.shape, dtype=bool)
+            for polygon in layer.polygons:
+                lo, hi = polygon.min(axis=0), polygon.max(axis=0)
+                box = (px >= lo[0]) & (px <= hi[0]) & (py >= lo[1]) & (py <= hi[1])
+                if not box.any():
+                    continue
+                idx = np.flatnonzero(box)
+                hit = np.array([point_in_polygon(a, b, polygon) for a, b in zip(px.flat[idx], py.flat[idx])])
+                inside.flat[idx[hit]] = True
+            cover += inside
+    return cover / samples ** 2
 
 
 def thermal_grid_shape(bounds: Sequence[float], step: float) -> tuple[int, int]:
@@ -511,13 +696,19 @@ def thermal_system(grid: ThermalGrid, substrate_h: float, handle: HandleGrid | N
 
     ny, nx = handle.shape
     per_layer = ny * nx
-    h_area = handle.step_m ** 2
+    wx, wy = (w * handle.unit_m for w in handle.widths)
+    h_area = (wy[:, None] * wx[None, :]).ravel()
     dz = handle.thickness_m
     k = handle.conductivity.reshape(handle.layers, per_layer)
     blocks = []
     for level in range(handle.layers):
-        kt = handle.conductivity[level] * dz[level]
-        blocks.append(_laplacian(_harmonic(kt[:, :-1], kt[:, 1:]), _harmonic(kt[:-1, :], kt[1:, :]), (ny, nx)))
+        kk = handle.conductivity[level]
+        # Face conductance: the two half cells in series (the harmonic mean on a uniform grid).
+        rx = (wx[:-1] / 2)[None, :] / kk[:, :-1] + (wx[1:] / 2)[None, :] / kk[:, 1:]
+        ry = (wy[:-1] / 2)[:, None] / kk[:-1, :] + (wy[1:] / 2)[:, None] / kk[1:, :]
+        gx = np.divide(dz[level] * wy[:, None], rx, out=np.zeros_like(rx), where=np.isfinite(rx) & (rx > 0))
+        gy = np.divide(dz[level] * wx[None, :], ry, out=np.zeros_like(ry), where=np.isfinite(ry) & (ry > 0))
+        blocks.append(_laplacian(gx, gy, (ny, nx)))
     rows, cols, data = [], [], []
 
     def link(a, b, g):
@@ -548,7 +739,7 @@ def thermal_system(grid: ThermalGrid, substrate_h: float, handle: HandleGrid | N
                               (np.concatenate([np.atleast_1d(r) for r in rows]),
                                np.concatenate([np.atleast_1d(c) for c in cols]))), shape=(total, total))
     stiffness = sp.block_diag([conduction] + blocks, format="csr") + coupling
-    handle_capacity = (handle.volumetric_capacity.reshape(handle.layers, per_layer) * dz[:, None] * h_area).ravel()
+    handle_capacity = (handle.volumetric_capacity.reshape(handle.layers, per_layer) * dz[:, None] * h_area[None, :]).ravel()
     return stiffness.tocsc(), np.concatenate((top_capacity, handle_capacity))
 
 
@@ -1167,8 +1358,9 @@ def _sampling_row(grid: ThermalGrid, points: np.ndarray) -> np.ndarray:
 def _bilinear(grid: _UniformGrid, points: np.ndarray, weights: np.ndarray):
     """(flat cell indices, weights) spreading each point's weight bilinearly over the grid."""
     ny, nx = grid.shape
-    fx = np.clip((points[:, 0] - grid.x[0]) / grid.step, 0, nx - 1)
-    fy = np.clip((points[:, 1] - grid.y[0]) / grid.step, 0, ny - 1)
+    # Fractional cell index between centres (graded handle grids included), clipped to the grid.
+    fx = np.interp(points[:, 0], grid.x, np.arange(nx, dtype=float))
+    fy = np.interp(points[:, 1], grid.y, np.arange(ny, dtype=float))
     ix0, iy0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
     ix1, iy1 = np.minimum(ix0 + 1, nx - 1), np.minimum(iy0 + 1, ny - 1)
     tx, ty = fx - ix0, fy - iy0
@@ -1310,11 +1502,14 @@ def simulate_network(
     handle: HandleGrid | None = None,
     probe_heaters: Mapping[str, str] | None = None,
     routes: Mapping[str, np.ndarray] | None = None,
+    live_probes: Callable[[float, np.ndarray, Mapping[str, float]], None] | None = None,
 ) -> NetworkResult:
     """Implicit-Euler transient with every channel following its own waveform.
 
     ``live(time_s, rise_k)``, if given, is called after every step with the flat temperature
     rise above ambient; the array is reused by the next step, so copy what you keep.
+    ``live_probes(time_s, arm_rise_k, arm_gain_k_per_w)`` likewise gets the probe rows (hot,
+    cold per probe, rise above ambient) after every step, for live optical outputs.
 
     ``handle``, if given, puts the silicon handle under the top sheet (see ``thermal_system``):
     ``substrate_h`` is then the oxide between them, and the handle's slow heating feeds back.
@@ -1436,6 +1631,8 @@ def simulate_network(
     record(0, u0, p0)
     if live is not None:
         live(0.0, rise[:count])
+    if live_probes is not None and probe_matrix is not None:
+        live_probes(0.0, probe_values[:, 0] - ambient_c, arm_gain)
     for n in range(1, steps + 1):
         if cancelled is not None and cancelled():
             raise SimulationCancelled()
@@ -1445,6 +1642,8 @@ def simulate_network(
         record(n, u, p)
         if live is not None:
             live(n * dt, rise[:count])
+        if live_probes is not None and probe_matrix is not None:
+            live_probes(n * dt, probe_values[:, n] - ambient_c, arm_gain)
         if progress is not None and (n == steps or n % max(1, steps // 200) == 0):
             progress(n, steps)
 

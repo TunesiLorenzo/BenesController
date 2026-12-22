@@ -329,10 +329,18 @@ class DSOX2022APowerMeter:
 
     def read_current_power(self, ceiling_override: float | None = None,
                            range_tracking_mode: str | None = None,
-                           ignore_jumps: bool = False) -> PowerReading:
+                           ignore_jumps: bool = False,
+                           duration_s: float | None = None) -> PowerReading:
+        """Acquire and average a waveform, optionally using a shorter temporary span.
+
+        ``duration_s`` does not change the saved acquisition span.  It is used by
+        lightweight displays that must not inherit a long transient-capture window.
+        """
         del range_tracking_mode, ignore_jumps
         with self._read_lock:
-            duration = float(self.settings["duration"])
+            duration = float(self.settings["duration"] if duration_s is None else duration_s)
+            if not math.isfinite(duration) or not 0 < duration <= MAX_SPAN_S:
+                raise ValueError(f"Acquisition span must be positive and no more than {MAX_SPAN_S:g} s")
             _times, samples = self._acquire(duration)
             ceiling = self.ceiling if ceiling_override is None else float(ceiling_override)
             if not math.isfinite(ceiling) or ceiling <= 0:

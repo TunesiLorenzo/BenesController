@@ -29,6 +29,10 @@ from benes.paths import app_dir
 IN_PLACE_TRAIN_S, IN_PLACE_VALIDATE_S = 80, 140
 IN_PLACE_POWER_METER = "Power meter (HP GPIB)"
 IN_PLACE_OSA = "OSA (WDM lines)"
+# The header is a status display, not a transient measurement.  Keep its
+# optional DSO-X voltage sample responsive even when a long span is configured
+# for heater-dynamics captures.
+ROUTE_SCOPE_DURATION_S = 0.1
 
 
 @dataclass
@@ -311,7 +315,8 @@ class RoutingMixin:
                 range_dbm = meter.read_range_dbm(channel)
                 adc = (self.power_meter.read_current_power(
                     ceiling_override=self.power_meter.full_scale + 1,
-                    range_tracking_mode=RANGE_TRACKING_OFF, ignore_jumps=True).raw_mean
+                    range_tracking_mode=RANGE_TRACKING_OFF, ignore_jumps=True,
+                    duration_s=ROUTE_SCOPE_DURATION_S).raw_mean
                        if self.power_meter.connected else None)
                 error = None
             except Exception as failure:

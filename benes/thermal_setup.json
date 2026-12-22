@@ -1,7 +1,7 @@
 {
   "format": "benes.thermal.setup",
   "version": 1,
-  "gds_path": "BenesLayout.gds",
+  "gds_path": "C:\\Users\\lorenzo\\Desktop\\Python\\BenesController\\benes\\BenesLayout_routed.gds",
   "cell": "TOP",
   "layers": {
     "1/0": {
@@ -18,8 +18,8 @@
     "11/0": {
       "role": "Heater",
       "material": {
-        "name": "TiW (effective)",
-        "electrical_conductivity": 1980000.0,
+        "name": "TiW (3.03 ohm/sq)",
+        "electrical_conductivity": 1650000.0,
         "thermal_conductivity": 12.0,
         "density": 14500.0,
         "heat_capacity": 170.0,
@@ -36,6 +36,21 @@
         "heat_capacity": 1005.0,
         "thickness_um": 4.5
       }
+    },
+    "12/0": {
+      "role": "Routing",
+      "material": {
+        "name": "TiW/Au routing",
+        "electrical_conductivity": 27900000.0,
+        "thermal_conductivity": 215.3,
+        "density": 17700.0,
+        "heat_capacity": 140.0,
+        "thickness_um": 0.6
+      }
+    },
+    "201/0": {
+      "role": "Ignore",
+      "material": null
     }
   },
   "background": {
@@ -187,8 +202,8 @@
       "x": 2431.9686,
       "y": -1790.6879,
       "waveform": {
-        "kind": "off",
-        "value": 0.0,
+        "kind": "constant",
+        "value": 2.26,
         "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
@@ -217,12 +232,12 @@
       "x": 2516.5868,
       "y": -1793.0384,
       "waveform": {
-        "kind": "off",
+        "kind": "step",
         "value": 0.0,
-        "high": 0.0,
+        "high": 4.0,
         "period_s": 0.001,
         "duty": 0.5,
-        "delay_s": 0.0
+        "delay_s": 2.0
       },
       "heater": "H3"
     },
@@ -292,8 +307,8 @@
       "x": 1491.7659,
       "y": -1748.3787,
       "waveform": {
-        "kind": "off",
-        "value": 0.0,
+        "kind": "constant",
+        "value": 2.38,
         "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
@@ -382,8 +397,8 @@
       "x": 624.42883,
       "y": -1727.2242,
       "waveform": {
-        "kind": "off",
-        "value": 0.0,
+        "kind": "constant",
+        "value": 2.45,
         "high": 0.0,
         "period_s": 0.001,
         "duty": 0.5,
@@ -457,24 +472,6 @@
       "resistance_ohm": 27.5748984828
     },
     {
-      "name": "R_H3_H2",
-      "node_a": "H3:A",
-      "node_b": "H2:A",
-      "resistance_ohm": 20.14146357
-    },
-    {
-      "name": "R_H2_H1",
-      "node_a": "H2:A",
-      "node_b": "H1:A",
-      "resistance_ohm": 4.40083291612
-    },
-    {
-      "name": "R_H1_GND1",
-      "node_a": "H1:A",
-      "node_b": "GND1",
-      "resistance_ohm": 12.0951946645
-    },
-    {
       "name": "R_V5_H5",
       "node_a": "V5",
       "node_b": "H5:B",
@@ -485,18 +482,6 @@
       "node_a": "V4",
       "node_b": "H4:B",
       "resistance_ohm": 22.1057571991
-    },
-    {
-      "name": "R_H5_H4",
-      "node_a": "H5:A",
-      "node_b": "H4:A",
-      "resistance_ohm": 4.5290937139
-    },
-    {
-      "name": "R_H4_GND2",
-      "node_a": "H4:A",
-      "node_b": "GND2",
-      "resistance_ohm": 9.026343048
     },
     {
       "name": "R_V7_H7",
@@ -511,18 +496,6 @@
       "resistance_ohm": 20.6590042108
     },
     {
-      "name": "R_H7_H6",
-      "node_a": "H7:A",
-      "node_b": "H6:A",
-      "resistance_ohm": 4.53324432143
-    },
-    {
-      "name": "R_H6_GND3",
-      "node_a": "H6:A",
-      "node_b": "GND3",
-      "resistance_ohm": 8.75127983256
-    },
-    {
       "name": "R_V9_H9",
       "node_a": "V9",
       "node_b": "H9:B",
@@ -533,18 +506,6 @@
       "node_a": "V8",
       "node_b": "H8:B",
       "resistance_ohm": 20.9356121107
-    },
-    {
-      "name": "R_H9_H8",
-      "node_a": "H9:A",
-      "node_b": "H8:A",
-      "resistance_ohm": 4.50833177045
-    },
-    {
-      "name": "R_H8_GND4",
-      "node_a": "H8:A",
-      "node_b": "GND4",
-      "resistance_ohm": 9.33948014461
     },
     {
       "name": "R_V12_H12",
@@ -565,49 +526,166 @@
       "resistance_ohm": 32.362538368
     },
     {
-      "name": "R_H12_H11",
-      "node_a": "H12:A",
-      "node_b": "H11:A",
-      "resistance_ohm": 19.2594998563
+      "name": "Rground_1_1",
+      "node_a": "H1:A",
+      "node_b": "H2:A",
+      "resistance_ohm": 4.40083291612
     },
     {
-      "name": "R_H11_H10",
-      "node_a": "H11:A",
-      "node_b": "H10:A",
+      "name": "Rground_1_2",
+      "node_a": "H1:A",
+      "node_b": "H3:A",
+      "resistance_ohm": 7.68211338754
+    },
+    {
+      "name": "Rground_1_3",
+      "node_a": "H1:A",
+      "node_b": "GND1",
+      "resistance_ohm": 12.0951946645
+    },
+    {
+      "name": "Rground_1_4",
+      "node_a": "H2:A",
+      "node_b": "H3:A",
+      "resistance_ohm": 20.14146357
+    },
+    {
+      "name": "Rground_1_5",
+      "node_a": "H2:A",
+      "node_b": "GND1",
+      "resistance_ohm": 33.5295831249
+    },
+    {
+      "name": "Rground_1_6",
+      "node_a": "H3:A",
+      "node_b": "GND1",
+      "resistance_ohm": 55.3565979773
+    },
+    {
+      "name": "Rground_2_1",
+      "node_a": "H4:A",
+      "node_b": "H5:A",
+      "resistance_ohm": 4.5290937139
+    },
+    {
+      "name": "Rground_2_2",
+      "node_a": "H4:A",
+      "node_b": "GND2",
+      "resistance_ohm": 9.026343048
+    },
+    {
+      "name": "Rground_2_3",
+      "node_a": "H5:A",
+      "node_b": "GND2",
+      "resistance_ohm": 38.1107897936
+    },
+    {
+      "name": "Rground_3_1",
+      "node_a": "H6:A",
+      "node_b": "H7:A",
+      "resistance_ohm": 4.53324432143
+    },
+    {
+      "name": "Rground_3_2",
+      "node_a": "H6:A",
+      "node_b": "GND3",
+      "resistance_ohm": 8.75127983256
+    },
+    {
+      "name": "Rground_3_3",
+      "node_a": "H7:A",
+      "node_b": "GND3",
+      "resistance_ohm": 38.8484467369
+    },
+    {
+      "name": "Rground_4_1",
+      "node_a": "H8:A",
+      "node_b": "H9:A",
+      "resistance_ohm": 4.50833177045
+    },
+    {
+      "name": "Rground_4_2",
+      "node_a": "H8:A",
+      "node_b": "GND4",
+      "resistance_ohm": 9.33948014461
+    },
+    {
+      "name": "Rground_4_3",
+      "node_a": "H9:A",
+      "node_b": "GND4",
+      "resistance_ohm": 41.4406598363
+    },
+    {
+      "name": "Rground_5_1",
+      "node_a": "H10:A",
+      "node_b": "H11:A",
       "resistance_ohm": 5.01674701568
     },
     {
-      "name": "R_H10_GND5",
+      "name": "Rground_5_2",
+      "node_a": "H10:A",
+      "node_b": "H12:A",
+      "resistance_ohm": 8.64812710505
+    },
+    {
+      "name": "Rground_5_3",
       "node_a": "H10:A",
       "node_b": "GND5",
       "resistance_ohm": 15.7940494361
+    },
+    {
+      "name": "Rground_5_4",
+      "node_a": "H11:A",
+      "node_b": "H12:A",
+      "resistance_ohm": 19.2594998563
+    },
+    {
+      "name": "Rground_5_5",
+      "node_a": "H11:A",
+      "node_b": "GND5",
+      "resistance_ohm": 36.8609434611
+    },
+    {
+      "name": "Rground_5_6",
+      "node_a": "H12:A",
+      "node_b": "GND5",
+      "resistance_ohm": 60.634010855
     }
   ],
   "settings": {
-    "thermal_grid_um": "1.5",
+    "thermal_grid_um": "20",
     "margin_um": "20.0",
     "electrical_grid_um": "auto",
     "contact_um": "3.0",
-    "total_us": "2000.0",
-    "step_us": "1.0",
+    "total_us": "10000000",
+    "step_us": "1000",
     "ambient_c": "20.0",
     "substrate_h": "311000.0",
     "frames": "101",
     "start_steady": false,
-    "domain": null,
+    "domain": [
+      135.44363417772,
+      -1860.81998309928,
+      2688.7825860927605,
+      -969.8422223607768
+    ],
     "handle_enabled": true,
     "handle_grid_um": "20.0",
-    "handle_margin_um": "1000.0",
-    "mount_h": "100000.0",
+    "handle_margin_um": "400.0",
+    "mount_h": "1000000.0",
     "trench_depth_um": "500.0",
-    "optical_enabled": false,
+    "mount_stack_enabled": true,
+    "die_bounds": "-4650, -4650, 4650, 4650",
+    "handle_growth": "1.25",
+    "holder_margin_um": "10000.0",
+    "optical_enabled": true,
     "optical_inputs_dbm": "0, off, off, off, off, off",
-    "optical_calibration": "ThermalData/mzi_cold_calibrations",
-    "optical_x_pi_mw": 25.0,
-    "optical_loss_db": 0.0,
     "optical_extinction_db": "fitted",
+    "optical_calibration": "ThermalData/mzi_cold_calibrations",
+    "optical_x_pi_mw": "25.0",
+    "optical_loss_db": "0.0",
     "optical_use_phase0": true,
-    "detector_enabled": false,
+    "detector_enabled": true,
     "detector_bandwidth_hz": "300-1000"
   },
   "probes": [
@@ -634,11 +712,11 @@
   },
   "calibration": {
     "S1.1": {
-      "x_pi_mw": 24.86865513385719,
-      "phase0_rad": -0.04363323129985819,
-      "extinction_db": 28.060000000000002,
-      "source": "20261207_104836_063730_single_S1_1",
-      "cross_voltage_v": 0.51,
+      "x_pi_mw": 24.619968582518617,
+      "phase0_rad": -0.06981317007977328,
+      "extinction_db": 28.129999999999995,
+      "source": "20261203_110049_034966_complete",
+      "cross_voltage_v": 0.64,
       "bar_voltage_v": 2.26
     },
     "S1.2": {
@@ -729,5 +807,31 @@
       "cross_voltage_v": 0.44,
       "bar_voltage_v": 2.44
     }
-  }
+  },
+  "slabs": [
+    {
+      "material": {
+        "name": "Thermal paste",
+        "electrical_conductivity": 0.0,
+        "thermal_conductivity": 2.0,
+        "density": 2500.0,
+        "heat_capacity": 800.0,
+        "thickness_um": 50.0
+      },
+      "die_only": true,
+      "first_layer_um": null
+    },
+    {
+      "material": {
+        "name": "Aluminium holder",
+        "electrical_conductivity": 35000000.0,
+        "thermal_conductivity": 237.0,
+        "density": 2700.0,
+        "heat_capacity": 897.0,
+        "thickness_um": 20000.0
+      },
+      "die_only": false,
+      "first_layer_um": 200.0
+    }
+  ]
 }

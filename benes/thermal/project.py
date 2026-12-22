@@ -15,6 +15,8 @@ from benes.thermal.model import (
     Material,
     Pad,
     Resistor,
+    Slab,
+    build_handle_grid,
 )
 
 DEFAULT_SETTINGS = {
@@ -35,6 +37,13 @@ DEFAULT_SETTINGS = {
     "handle_margin_um": 1000.0,
     "mount_h": 1e5,
     "trench_depth_um": 0.0,
+    # Real mount under the handle: the handle spans the whole die (graded lateral grid) and the
+    # setup's slabs (die attach, holder) sit below it; mount h then joins the last slab to the
+    # regulated Peltier face.
+    "mount_stack_enabled": False,
+    "die_bounds": None,                 # "x0, y0, x1, y1" in GDS units
+    "handle_growth": 1.3,
+    "holder_margin_um": 10000.0,        # holder beyond the die on every side
     # Phase-only optical model of the network, driven by the MZI arm temperatures.
     "optical_enabled": False,
     "optical_inputs_dbm": "0, off, off, off, off, off",
@@ -48,6 +57,22 @@ DEFAULT_SETTINGS = {
     # One value, or the range of an HP 81521B analog output (300 to 1000 Hz with range and head).
     "detector_bandwidth_hz": "300-1000",
 }
+
+
+def default_slabs() -> list[Slab]:
+    """Die attach (paste, on the die only) and an aluminium holder down to the Peltier face."""
+    return [Slab(MATERIAL_PRESETS["Thermal paste"], die_only=True),
+            Slab(MATERIAL_PRESETS["Aluminium holder"], die_only=False, first_layer_um=200.0)]
+
+
+def parse_bounds(value) -> tuple[float, float, float, float] | None:
+    """'x0, y0, x1, y1' (or a list) as a box; None or empty for none."""
+    if value in (None, ""):
+        return None
+    parts = [float(v) for v in (str(value).replace(";", ",").split(",") if isinstance(value, str) else value)]
+    if len(parts) != 4 or not (parts[2] > parts[0] and parts[3] > parts[1]):
+        raise ValueError("Die bounds must be x0, y0, x1, y1 with x1 > x0 and y1 > y0")
+    return tuple(parts)
 
 
 def key_text(key: LayerKey) -> str:
@@ -80,6 +105,21 @@ class Project:
     # MZI calibration fits embedded in the setup (optics.calibration_to_dict form), so the
     # setup runs without the calibration folder.
     calibration: dict = field(default_factory=dict)
+    # Layers under the handle, top first (die attach, holder), used with mount_stack_enabled.
+    slabs: list[Slab] = field(default_factory=list)
+
+    def handle_grid(self, layout, bounds, settings, **kwargs):
+        """The handle (and, with the mount stack, the slabs under it) for a thermal box."""
+        stack = bool(settings.get("mount_stack_enabled"))
+        die = parse_bounds(settings.get("die_bounds")) if stack else None
+        if stack and die is None:
+            raise ValueError("The mount stack needs the die outline (die bounds x0, y0, x1, y1)")
+        return build_handle_grid(layout, self.layers, self.handle, bounds, float(settings["handle_grid_um"]),
+                                 float(settings["handle_margin_um"]), float(settings["trench_depth_um"]),
+                                 float(settings["mount_h"]), die_bounds=die,
+                                 slabs=tuple(self.slabs) if stack else (),
+                                 outer_margin_um=float(settings.get("holder_margin_um") or 0.0),
+                                 growth=float(settings.get("handle_growth") or 1.3), **kwargs)
 
     def node_names(self) -> list[str]:
         nodes = [pad.name for pad in self.pads]
@@ -114,6 +154,8 @@ class Project:
         }
         if self.calibration:
             data["calibration"] = self.calibration
+        if self.slabs:
+            data["slabs"] = [slab.to_dict() for slab in self.slabs]
         return json.dumps(data, indent=2)
 
     @classmethod
@@ -136,4 +178,5 @@ class Project:
             settings, list(data.get("probes", [])),
             Material.from_dict(data["handle"]) if data.get("handle") else DEFAULT_HANDLE,
             dict(data.get("calibration") or {}),
+            [Slab.from_dict(item) for item in data.get("slabs", [])],
         )

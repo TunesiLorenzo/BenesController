@@ -39,7 +39,7 @@ from benes.thermal.model import (
     SimulationCancelled,
     ThermalGrid,
     Waveform,
-    build_handle_grid,
+    graded_axis,
     build_thermal_grid,
     extract_heater,
     load_gds,
@@ -54,12 +54,13 @@ from benes.core.network import BenesNetwork
 from benes.thermal.layout_view import LayoutView
 from benes.thermal.live import StepResponse, compute_step_response
 from benes.thermal.optics import (DEFAULT_EXTINCTION_DB, MziPhase, OpticalResult, detected_dbm, load_calibration,
-                                  parse_bandwidths,
+                                  parse_bandwidths, equivalent_drive_mw, port_powers,
                                   mw_to_dbm, optical_outputs)
 from benes.thermal.optics import parse_input_dbm as _parse_inputs
 from benes.thermal.optics import parse_routes, route_states
 from benes.thermal.optics import calibration_from_dict, calibration_to_dict
-from benes.thermal.project import DEFAULT_SETTINGS, Project, default_setting, key_text
+from benes.thermal.project import (DEFAULT_SETTINGS, Project, default_setting, default_slabs, key_text,
+                                   parse_bounds)
 
 # Notebook tabs that are not yet mapped have a 1x1 px canvas; constrained layout
 # then warns harmlessly until the tab is shown at its real size.
@@ -369,11 +370,21 @@ class ThermalSimulatorApp(tk.Tk):
         self.handle_margin = self._entry_row(box, "Handle margin around the box (µm)", settings["handle_margin_um"])
         self.mount_h = self._entry_row(box, "Mount h, handle bottom (W/m² K)", settings["mount_h"])
         self.trench_depth = self._entry_row(box, "Trench depth into the handle (µm)", settings["trench_depth_um"])
-        for variable in (self.handle_grid, self.handle_margin):
+        self.mount_stack = tk.BooleanVar(value=settings["mount_stack_enabled"])
+        ttk.Checkbutton(box, text="Real mount: handle over the whole die, die attach and holder below",
+                        variable=self.mount_stack, command=self._schedule_box_redraw).pack(anchor="w", pady=(4, 0))
+        self.die_bounds = self._entry_row(box, "Die outline x0, y0, x1, y1 (GDS)",
+                                          "" if settings["die_bounds"] is None else settings["die_bounds"])
+        self.handle_growth = self._entry_row(box, "Handle cell growth outside the margin", settings["handle_growth"])
+        self.holder_margin = self._entry_row(box, "Holder beyond the die (µm)", settings["holder_margin_um"])
+        self._buttons(box, ("Die attach / holder...", self.edit_slabs))
+        for variable in (self.handle_grid, self.handle_margin, self.die_bounds, self.handle_growth, self.holder_margin):
             variable.trace_add("write", self._schedule_box_redraw)
         ttk.Label(box, wraplength=350, text="The handle is meshed in sublayers (5, 10, 20 … µm) on its own coarse "
                   "grid, wider than the thermal box by the margin; its sides are insulated. Mount h couples its "
-                  "bottom to the ambient (0 = insulated). Trench layers cut into it to the given depth.").pack(anchor="w")
+                  "bottom to the ambient (0 = insulated). Trench layers cut into it to the given depth. With the "
+                  "real mount the handle covers the die (cells growing outside the margin), the die attach and the "
+                  "holder sit below it, and mount h joins the holder bottom to the regulated Peltier face.").pack(anchor="w")
 
         box = self._section(controls, "6. MZI arm probes")
         self.probe_tree = self._tree(box, (("name", "MZI", 110), ("device", "Heater", 80)), height=6,
@@ -604,6 +615,9 @@ class ThermalSimulatorApp(tk.Tk):
             "handle_enabled": bool(self.handle_enabled.get()),
             "handle_grid_um": self.handle_grid.get(), "handle_margin_um": self.handle_margin.get(),
             "mount_h": self.mount_h.get(), "trench_depth_um": self.trench_depth.get(),
+            "mount_stack_enabled": bool(self.mount_stack.get()),
+            "die_bounds": self.die_bounds.get().strip() or None,
+            "handle_growth": self.handle_growth.get(), "holder_margin_um": self.holder_margin.get(),
             "optical_enabled": bool(self.optical_enabled.get()), "optical_inputs_dbm": self.optical_inputs.get(),
             "optical_extinction_db": self.optical_extinction.get(),
             "optical_calibration": self.optical_calibration.get(), "optical_x_pi_mw": self.optical_x_pi.get(),
@@ -616,10 +630,16 @@ class ThermalSimulatorApp(tk.Tk):
                       "total_us": "Total time", "step_us": "Time step", "ambient_c": "Ambient",
                       "substrate_h": "Substrate h", "frames": "Map frames", "handle_grid_um": "Handle grid",
                       "handle_margin_um": "Handle margin", "mount_h": "Mount h", "trench_depth_um": "Trench depth",
+                      "handle_growth": "Handle cell growth", "holder_margin_um": "Holder margin",
                       "optical_x_pi_mw": "x_π", "optical_loss_db": "Loss per MZI"}
             for key, label in labels.items():
                 values[key] = _number(tk.StringVar(value=values[key]), label)
             values["frames"] = int(values["frames"])
+            parse_bounds(values["die_bounds"])
+            if values["mount_stack_enabled"] and values["die_bounds"] is None:
+                raise ValueError("The real mount needs the die outline (x0, y0, x1, y1)")
+            if values["handle_growth"] < 1:
+                raise ValueError("Handle cell growth must be at least 1")
             if values["optical_x_pi_mw"] <= 0:
                 raise ValueError("x_π must be positive")
             parse_bandwidths(values["detector_bandwidth_hz"])
@@ -641,6 +661,10 @@ class ThermalSimulatorApp(tk.Tk):
             variable.set(str(merged[key]))
         self.start_steady.set(bool(merged["start_steady"]))
         self.handle_enabled.set(bool(merged["handle_enabled"]))
+        self.mount_stack.set(bool(merged["mount_stack_enabled"]))
+        self.die_bounds.set("" if merged["die_bounds"] is None else str(merged["die_bounds"]))
+        self.handle_growth.set(str(merged["handle_growth"]))
+        self.holder_margin.set(str(merged["holder_margin_um"]))
         for key, variable in (("optical_inputs_dbm", self.optical_inputs), ("optical_x_pi_mw", self.optical_x_pi),
                               ("optical_extinction_db", self.optical_extinction),
                               ("optical_loss_db", self.optical_loss), ("optical_calibration", self.optical_calibration),
@@ -860,6 +884,20 @@ class ThermalSimulatorApp(tk.Tk):
             self.project.handle = dialog.setting.material
             self._model_changed(heaters=False)
             self.refresh_layers()
+
+    def edit_slabs(self):
+        """Edit the die attach and holder materials (created with the defaults the first time)."""
+        if not self.project.slabs:
+            self.project.slabs = default_slabs()
+        edited = []
+        for number, slab in enumerate(self.project.slabs, start=1):
+            where = "die only" if slab.die_only else "wider than the die"
+            dialog = LayerDialog(self, None, LayerSetting("Passive", slab.material), background=True,
+                                 title=f"Mount slab {number} of {len(self.project.slabs)} ({where})")
+            self.wait_window(dialog)
+            edited.append(slab if dialog.setting is None else dataclasses.replace(slab, material=dialog.setting.material))
+        self.project.slabs = edited
+        self._model_changed(heaters=False)
 
     def _model_changed(self, heaters=True):
         if heaters:
@@ -1236,6 +1274,23 @@ class ThermalSimulatorApp(tk.Tk):
         if not step > 0 or margin < 0:
             return None
         x0, y0, x1, y1 = box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin
+        if self.mount_stack.get():
+            try:
+                die = parse_bounds(self.die_bounds.get().strip() or None)
+                growth = float(self.handle_growth.get())
+                outer = self.layout.um(float(self.holder_margin.get())) if any(
+                    not slab.die_only for slab in self.project.slabs) else 0.0
+                layers += sum(1 if slab.first_layer_um is None else
+                              len(handle_layer_thicknesses(slab.material.thickness_um, slab.first_layer_um))
+                              for slab in self.project.slabs)
+            except ValueError:
+                return None
+            if die is not None and growth >= 1:
+                x0, y0, x1, y1 = max(x0, die[0]), max(y0, die[1]), min(x1, die[2]), min(y1, die[3])
+                xs, wx = graded_axis(x0, x1, step, die[0] - outer, die[2] + outer, growth, (die[0], die[2]))
+                ys, wy = graded_axis(y0, y1, step, die[1] - outer, die[3] + outer, growth, (die[1], die[3]))
+                return (xs[0] - wx[0] / 2, ys[0] - wy[0] / 2, xs[-1] + wx[-1] / 2, ys[-1] + wy[-1] / 2,
+                        (layers, len(ys), len(xs)))
         rows, cols = thermal_grid_shape((x0, y0, x1, y1), step)
         return x0, y0, x0 + cols * step, y0 + rows * step, (layers, rows, cols)
 
@@ -1728,8 +1783,15 @@ class ThermalSimulatorApp(tk.Tk):
             return
         self.project.settings = settings
         layers, background, layout = dict(self.project.layers), self.project.background, self.layout
-        handle_material = self.project.handle
+        project = self.project
         heaters = list(self.project.heaters)
+        live_optics = None
+        if settings["optical_enabled"]:
+            try:
+                live_optics = self._live_optics_feed(probes, _parse_inputs(settings["optical_inputs_dbm"]),
+                                                     self.optical_models(), _number(self.optical_loss, "Loss per MZI"))
+            except Exception as exc:
+                self._set_status(f"Live optics off: {exc}")
         self._running = True
         self._cancel.clear()
         self.run_button.configure(state="disabled")
@@ -1747,9 +1809,7 @@ class ThermalSimulatorApp(tk.Tk):
                 grid = build_thermal_grid(layout, layers, background, bounds, settings["thermal_grid_um"])
                 handle = None
                 if settings["handle_enabled"]:
-                    handle = build_handle_grid(layout, layers, handle_material, bounds, settings["handle_grid_um"],
-                                               settings["handle_margin_um"], settings["trench_depth_um"],
-                                               settings["mount_h"])
+                    handle = project.handle_grid(layout, bounds, settings, max_cells=1_500_000)
                 extra = "" if handle is None else (
                     f" + handle {handle.shape[1]} x {handle.shape[0]} x {handle.layers}")
                 self.after(0, lambda: (self._set_status(
@@ -1771,7 +1831,7 @@ class ThermalSimulatorApp(tk.Tk):
                     grid, solutions, circuit, settings["total_us"] * 1e-6, settings["step_us"] * 1e-6,
                     settings["ambient_c"], settings["substrate_h"], probes, settings["frames"],
                     settings["start_steady"], progress=progress, cancelled=self._cancel.is_set, live=live,
-                    handle=handle, probe_heaters=probe_heaters or None)
+                    handle=handle, probe_heaters=probe_heaters or None, live_probes=live_optics)
             except SimulationCancelled:
                 self.after(0, lambda: self._finish_run(None, None, None, heaters, "Simulation cancelled"))
                 return
@@ -1808,7 +1868,8 @@ class ThermalSimulatorApp(tk.Tk):
 
     # ------------------------------------------------------- live switching
     LIVE_KEYS = ("thermal_grid_um", "margin_um", "electrical_grid_um", "contact_um", "substrate_h", "domain",
-                 "handle_enabled", "handle_grid_um", "handle_margin_um", "mount_h", "trench_depth_um")
+                 "handle_enabled", "handle_grid_um", "handle_margin_um", "mount_h", "trench_depth_um",
+                 "mount_stack_enabled", "die_bounds", "handle_growth", "holder_margin_um")
 
     def start_live_switching(self):
         """Build (or reuse) the step responses of every heater, then open the live switching window."""
@@ -1851,7 +1912,7 @@ class ThermalSimulatorApp(tk.Tk):
             open_window(cached[1])
             return
         layers, background, layout = dict(self.project.layers), self.project.background, self.layout
-        handle_material = self.project.handle
+        project = self.project
         self._running = True
         self._cancel.clear()
         self.run_button.configure(state="disabled")
@@ -1870,11 +1931,12 @@ class ThermalSimulatorApp(tk.Tk):
                 grid = build_thermal_grid(layout, layers, background, bounds, settings["thermal_grid_um"])
                 handle = None
                 if settings["handle_enabled"]:
-                    handle = build_handle_grid(layout, layers, handle_material, bounds, settings["handle_grid_um"],
-                                               settings["handle_margin_um"], settings["trench_depth_um"],
-                                               settings["mount_h"])
+                    handle = project.handle_grid(layout, bounds, settings, max_cells=1_500_000)
+                # With the real mount, every crosstalk term settles on its own (seconds) time scale,
+                # not at 0.2 % of the self-heating, which would cut the slow chip-scale tail.
+                floor = 1e-3 if settings.get("mount_stack_enabled") else None
                 response = compute_step_response(grid, solutions, settings["substrate_h"], probes, handle,
-                                                 progress=progress, cancelled=self._cancel.is_set)
+                                                 progress=progress, cancelled=self._cancel.is_set, floor=floor)
             except Exception as exc:
                 self.after(0, lambda error=exc: finish(None, error))
                 return
@@ -1900,6 +1962,76 @@ class ThermalSimulatorApp(tk.Tk):
             open_window(response)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _live_optics_feed(self, probes, inputs, models, loss):
+        """A ``live_probes`` callback: phases and port powers at every step, drawn ~4 times a second.
+
+        Runs in the solver thread; the GUI only gets copies, through ``after``.
+        """
+        names = list(BenesNetwork().switches)
+        index = {probe.name: i for i, probe in enumerate(probes)}
+        state = {"t": [], "phase": [], "out": [], "last": 0.0}
+        self._live_optics_pending = False
+        self._live_optics_axes = None
+
+        def feed(time_s, arm, gains):
+            phase = np.empty(len(names))
+            for k, name in enumerate(names):
+                model = models.get(name, MziPhase())
+                i = index.get(name)
+                drive = 0.0 if i is None or not gains.get(name) else equivalent_drive_mw(
+                    arm[2 * i] - arm[2 * i + 1], gains[name])
+                phase[k] = model.phase(drive)
+            out = port_powers(names, phase[:, None], models, inputs, loss)[:, 0]
+            state["t"].append(time_s)
+            state["phase"].append(phase)
+            state["out"].append(out)
+            now = time.monotonic()
+            if self._live_optics_pending or now - state["last"] < 0.25:
+                return
+            state["last"] = now
+            self._live_optics_pending = True
+            snapshot = (np.array(state["t"]), np.array(state["phase"]).T, np.array(state["out"]).T)
+            self.after(0, lambda: self._show_live_optics(names, inputs, *snapshot))
+
+        return feed
+
+    def _show_live_optics(self, names, inputs, times, phase, out):
+        self._live_optics_pending = False
+        if not self._running:
+            return
+        figure = self.figures["Optical"]
+        if self._live_optics_axes is None:
+            figure.clear()
+            port_ax, phase_ax = figure.subplots(2, 1, sharex=True)
+            colors = __import__("matplotlib").colormaps["tab20"]
+            ports = [port_ax.plot([], [], color=colors(2 * k % 20), label=f"Out{k + 1}")[0] for k in range(len(out))]
+            phases = [phase_ax.plot([], [], color=colors(k % 20), label=_plain(n))[0] for k, n in enumerate(names)]
+            lit = ", ".join(f"In{k + 1} {v:g} dBm" for k, v in sorted(inputs.items()))
+            port_ax.set_title(_plain(f"Live output port power ({lit})"))
+            port_ax.set_ylabel("Power (dBm)")
+            port_ax.legend(fontsize=6, ncol=3, loc="lower left")
+            phase_ax.set_title("Live MZI phase (0 = cross, 1 = bar)")
+            phase_ax.set_ylabel("φ / π")
+            phase_ax.set_xlabel("Time (µs)")
+            phase_ax.legend(fontsize=6, ncol=4, loc="upper left")
+            for axis in (port_ax, phase_ax):
+                axis.grid(alpha=0.25)
+            self._live_optics_axes = (port_ax, phase_ax, ports, phases)
+        port_ax, phase_ax, ports, phases = self._live_optics_axes
+        t_us = times * 1e6
+        for line, row in zip(ports, out):
+            line.set_data(t_us, row)
+        for line, row in zip(phases, phase):
+            line.set_data(t_us, row / np.pi)
+        finite = out[np.isfinite(out)]
+        if finite.size:
+            top = float(finite.max())
+            port_ax.set_ylim(top - 60, top + 3)
+        port_ax.set_xlim(0, max(float(t_us[-1]), 1e-3))
+        phase_ax.relim()
+        phase_ax.autoscale_view(scalex=False)
+        self.canvases["Optical"].draw_idle()
 
     def _start_live(self, grid, heaters, ambient_c):
         """Show the thermal box on the Temperature tab and refresh it while the run integrates."""
@@ -1984,7 +2116,8 @@ class ThermalSimulatorApp(tk.Tk):
         result = self.result
         handle = self.result_handle
         if result.handle_frames is not None and handle is not None and self.map_choice.get() == MAP_HANDLE:
-            return result.handle_frames, handle.extent, "Handle top"
+            iy, ix, extent = handle.uniform_index()
+            return result.handle_frames[:, iy, ix], extent, "Handle top"
         return result.frames, self.result_grid.extent, "Temperature"
 
     def draw_temperature(self):

@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from benes.gui.app import BenesApp
 from benes.gui.calibration import DETECT_OSA, DETECT_POWER_METER, METER_ARDUINO_HP, METER_HP
@@ -80,6 +81,39 @@ class GlobalDetectorHeaderTests(unittest.TestCase):
         self.assertEqual(app.route_arduino_var.get(),
                          "PM: -12.35 dBm | DSO-X 51.25 V | HP range -40 dBm | HP 8152A")
         self.assertEqual(ranges, [-40])
+
+    def test_direct_hp_header_uses_a_short_dsox_sample(self):
+        calls = []
+
+        class ScopeMeter:
+            connected = True
+            full_scale = 10.0
+
+            def read_current_power(self, **kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(raw_mean=0.25)
+
+        hp = SimpleNamespace(
+            read_dbm_or_none=lambda: -12.0,
+            read_range_dbm=lambda _channel: -40,
+        )
+        app = SimpleNamespace(
+            hp_meter_session=hp,
+            hp_meter_session_options={"channel": "A"},
+            power_meter=ScopeMeter(),
+            _route_arduino_busy=False,
+            _route_arduino_started=None,
+            route_arduino_available=lambda: True,
+            route_arduino_var=Value(""),
+            after=lambda _delay, callback, *args: callback(*args),
+        )
+        app.finish_direct_hp_power = RoutingMixin.finish_direct_hp_power.__get__(app)
+        with patch("benes.gui.routing.threading.Thread") as thread:
+            thread.side_effect = lambda target, daemon: SimpleNamespace(start=target)
+            RoutingMixin.poll_direct_hp_power(app, METER_HP)
+
+        self.assertEqual(calls[0]["duration_s"], 0.1)
+        self.assertIn("DSO-X 0.25 V", app.route_arduino_var.get())
 
     def make_poll_app(self, activities=(), busy=False, started=None):
         app = SimpleNamespace(

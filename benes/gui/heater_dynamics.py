@@ -11,6 +11,7 @@ The tab can run in its own window. Its settings live in Tk variables created
 once, so detaching or re-attaching rebuilds only the widgets.
 """
 
+import json
 import math
 from pathlib import Path
 import threading
@@ -37,16 +38,29 @@ from benes.measurements.thermal_coupling import (DISTANCE_LABELS, create_folder,
                                                  choose_fixed_range, confirm_fixed_range, find_quadrature,
                                                  kappa_by_distance, opposite_quadrature_endpoints,
                                                  probe_voltages, run_thermal_coupling, state_voltages)
-from benes.measurements.toggle_transient import (DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_WIDTH_HZ, MAX_RAMP_COMMANDS,
-                                                 draw_toggle,
+from benes.measurements.toggle_transient import (DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_WIDTH_HZ, draw_toggle,
                                                  export_figure, notched_result, plan_levels,
-                                                 run_toggle_transient, run_triangle_transient,
-                                                 triangle_ramp_parameters, save_toggle_transient,
+                                                 light_path_folder, plan_random_light_paths,
+                                                 run_toggle_transient, save_toggle_transient,
                                                  scan_folder, summarize, switch_folder_name,
+                                                 validate_detector_baseline,
+                                                 write_light_path_plan, write_light_path_scan_settings,
                                                  write_scan_summary)
 from benes.paths import app_dir
 
 CALIBRATION_SUBFOLDER = "calibration"
+
+
+def remaining_time_text(seconds):
+    """Compact, rounded-up duration for live measurement estimates."""
+    seconds = max(0, math.ceil(float(seconds)))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if hours:
+        return f"{hours} h {minutes:02d} min"
+    if minutes:
+        return f"{minutes} min {seconds:02d} s"
+    return f"{seconds} s"
 
 
 class HeaterDynamicsMixin:
@@ -130,8 +144,11 @@ class HeaterDynamicsMixin:
         self.toggle_low_var = tk.StringVar(value="0")
         self.toggle_high_var = tk.StringVar(value="")
         self.toggle_half_ms_var = tk.StringVar(value="50")
-        self.toggle_ramp_ms_per_v_var = tk.StringVar(value="100")
         self.toggle_cycles_var = tk.StringVar(value="200")
+        self.path_scan_folder_var = tk.StringVar(value=str(app_dir() / "Results" / "Light_path_scan"))
+        # Empty follows the chosen half-period, which is already the user's
+        # estimate of how long the heater response needs to settle.
+        self.path_restore_ms_var = tk.StringVar(value="")
         # One period of the ~41.7 Hz vibration line, so every edge lands at a random vibration phase.
         self.toggle_jitter_ms_var = tk.StringVar(value="24")
         self.toggle_notch_var = tk.BooleanVar(value=False)
@@ -213,7 +230,7 @@ class HeaterDynamicsMixin:
                 listbox.selection_set(index)
 
     def build_toggle_transient(self, page):
-        """Drive square toggles or individual triangular ramps and average the optical response."""
+        """Drive square toggles and average the optical response."""
         box = ttk.LabelFrame(page, text="Heater toggle transient", padding=(18, 12))
         box.pack(fill="both", expand=True, pady=(12, 0))
         controls = ttk.Frame(box)
@@ -236,7 +253,6 @@ class HeaterDynamicsMixin:
         for row, (label, variable) in enumerate((("Low [V]", self.toggle_low_var),
                                                  ("High [V] (blank = bar cal.)", self.toggle_high_var),
                                                  ("Half-period [ms]", self.toggle_half_ms_var),
-                                                 ("Ramp [ms per 1 V] (scan)", self.toggle_ramp_ms_per_v_var),
                                                  ("Cycles", self.toggle_cycles_var),
                                                  ("Random extra delay [ms] (together)", self.toggle_jitter_ms_var),
                                                  ("Marker: edge latency [ms]", self.toggle_latency_ms_var),
@@ -263,24 +279,37 @@ class HeaterDynamicsMixin:
         self.toggle_stop_button = ttk.Button(buttons, text="Stop", state="disabled",
                                              command=self.stop_toggle_transient)
         self.toggle_stop_button.pack(side="left", padx=6)
+        ttk.Label(controls, text="Light-path scan save folder").grid(row=14, column=0, sticky="w", pady=(8, 2))
+        path_folder = ttk.Frame(controls)
+        path_folder.grid(row=14, column=1, sticky="w", pady=(8, 2))
+        ttk.Entry(path_folder, textvariable=self.path_scan_folder_var, width=20).pack(side="left")
+        ttk.Button(path_folder, text="Browse…", command=self.choose_path_scan_folder).pack(side="left", padx=(4, 0))
+        ttk.Label(controls, text="Path restore [ms] (blank = half-period)").grid(
+            row=15, column=0, sticky="w", pady=2)
+        ttk.Entry(controls, textvariable=self.path_restore_ms_var, width=10).grid(
+            row=15, column=1, sticky="w", pady=2)
+        self.path_scan_button = ttk.Button(controls, text="Random light-path scan",
+                                           command=self.start_random_light_path_scan)
+        self.path_scan_button.grid(row=16, column=0, columnspan=2, sticky="w", pady=(4, 0))
         if self.toggle_test_running:
-            for button in (self.toggle_start_button, self.toggle_scan_button):
+            for button in (self.toggle_start_button, self.toggle_scan_button, self.path_scan_button):
                 button.configure(state="disabled")
             self.toggle_stop_button.configure(state="normal" if self.toggle_stop is not None else "disabled")
         ttk.Label(controls, textvariable=self.toggle_status_var, wraplength=260, foreground="#9baec6").grid(
-            row=14, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        ttk.Label(controls, text="Aggressor scan ramps Low → High → Low for each switch alone. "
-                                 "Rise and fall each take |High − Low| × Ramp ms per 1 V "
-                                 "(0 → 4 V at 100 ms/V takes 400 ms each way). "
-                                 "The detector records the full Half-period, including the hold at High or Low. "
-                                 "Toggle together remains square; random delay applies only there. "
+            row=17, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Label(controls, text="Aggressor scan square-toggles each selected switch alone between Low and High. "
+                                 "Random light-path scan measures 18 paths: for every input it randomly chooses "
+                                 "one output from each final-stage pair (1/2, 3/4, 5/6), applies the calibrated "
+                                 "path states, holds every off-path MZI at 0 V, then square-toggles those MZIs "
+                                 "one at a time. Before every aggressor it restores the complete path and waits "
+                                 "Path restore; blank uses one Half-period. Random delay applies only to Toggle together. "
                                  "Uses DSO-X captures with a fixed HP range. USB and board latency add "
                                  "delay and jitter before voltage changes. Markers are expectations "
                                  "drawn on square-toggle plots, not fits. "
                                  "The notch only affects plots: saved traces stay raw, and scans also get an "
-                                 "overlay_notch.png. Data and figures go to the dataset's aggressor_toggle folder "
-                                 "(Results/Toggle_transient without a dataset).",
-                  wraplength=260, foreground="#9baec6").grid(row=15, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                                 "overlay_notch.png. Each random path gets a date-time-inputX-outputY folder "
+                                 "under the save folder selected above.",
+                  wraplength=260, foreground="#9baec6").grid(row=18, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         self.toggle_canvas = None
         try:
@@ -406,6 +435,16 @@ class HeaterDynamicsMixin:
             raise ValueError(f"DSO-X upper voltage must be between 0 and the {ceiling:g} V ceiling")
         return value
 
+    def choose_path_scan_folder(self):
+        """Choose the parent directory that will receive one folder per light path."""
+        current = Path(self.path_scan_folder_var.get().strip() or app_dir() / "Results")
+        initial = current if current.is_dir() else current.parent
+        folder = filedialog.askdirectory(parent=self.heater_dynamics_parent(),
+                                         title="Random light-path scan save folder",
+                                         initialdir=initial)
+        if folder:
+            self.path_scan_folder_var.set(folder)
+
     def start_toggle_transient(self, scan=False):
         """Toggle selected heaters while one routed input illuminates the DSO-X detector."""
         try:
@@ -428,22 +467,14 @@ class HeaterDynamicsMixin:
             if not 1 <= cycles <= 10000:
                 raise ValueError("Cycles must be between 1 and 10000")
             half_s = float(self.toggle_half_ms_var.get()) / 1000
-            ramp_ms_per_v = None
-            ramp_times = {}
             if scan:
-                ramp_ms_per_v = float(self.toggle_ramp_ms_per_v_var.get())
-                for name in names:
-                    ramp_s, steps = triangle_ramp_parameters(lows[name], highs[name], ramp_ms_per_v, half_s)
-                    if 2 * cycles * steps > MAX_RAMP_COMMANDS:
-                        raise ValueError("Too many ramp commands; reduce Cycles or increase ramp speed")
-                    ramp_times[name] = ramp_s
                 jitter_s = 0.0
             else:
                 jitter_s = float(self.toggle_jitter_ms_var.get() or 0) / 1000
                 if not math.isfinite(jitter_s) or not 0 <= jitter_s <= 5:
                     raise ValueError("Random extra delay must be between 0 and 5000 ms")
             notch = self.toggle_notch()
-            markers = None if scan else self.toggle_markers_ms()
+            markers = self.toggle_markers_ms()
             if markers is not None:
                 latency, _self_tau, crosstalk_tau = markers
                 needed_ms = latency + 5 * crosstalk_tau
@@ -477,12 +508,13 @@ class HeaterDynamicsMixin:
             "markers_ms": None if markers is None else dict(zip(("latency", "self_tau", "crosstalk_tau"), markers)),
             "mode": "aggressor_scan" if scan else "toggle_together",
             "jitter_ms": jitter_s * 1000,
-            "ramp_ms_per_v": ramp_ms_per_v,
         }
         self.toggle_test_running = True
         self.toggle_stop = threading.Event()
         for button in (self.toggle_start_button, self.toggle_scan_button):
             button.configure(state="disabled")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="disabled")
         if hasattr(self, "impulse_start_button"):
             self.impulse_start_button.configure(state="disabled")
         self.toggle_stop_button.configure(state="normal")
@@ -525,9 +557,9 @@ class HeaterDynamicsMixin:
                     try:
                         if scan:
                             name = group[0]
-                            result = run_triangle_transient(
-                                self.power_meter, self.controller, lows[name], highs[name],
-                                ramp_ms_per_v, half_s, cycles, name, stop=stop, progress=progress)
+                            result = run_toggle_transient(
+                                self.power_meter, self.controller, {name: lows[name]}, {name: highs[name]},
+                                half_s, cycles, stop=stop, progress=progress)
                         else:
                             result = run_toggle_transient(
                                 self.power_meter, self.controller, {name: lows[name] for name in group},
@@ -543,8 +575,6 @@ class HeaterDynamicsMixin:
                     title = (f"Aggressor {label} · output {context['output']} · "
                              f"{lows[group[0]]:g}↔{highs[group[0]]:g} V · "
                              f"half-period {half_s * 1000:g} ms")
-                    if scan:
-                        title += f" · ramp {ramp_times[group[0]] * 1000:g} ms"
                     if not scan and jitter_s:
                         title += f" + 0…{jitter_s * 1000:g} ms random"
                     export_figure(result, target / "toggle_edges.png", markers, title)
@@ -559,7 +589,7 @@ class HeaterDynamicsMixin:
                     results.append((label, result))
                 if scan:
                     unit = results[-1][1].get("signal_unit", "ADC") if results else "ADC"
-                    write_scan_summary(folder, rows, markers, notch=notch, signal_unit=unit, waveform="triangle")
+                    write_scan_summary(folder, rows, markers, notch=notch, signal_unit=unit, waveform="square")
             except Exception as failure:
                 error = str(failure)
             finally:
@@ -592,6 +622,8 @@ class HeaterDynamicsMixin:
         self.toggle_stop = None
         for button in (self.toggle_start_button, self.toggle_scan_button):
             button.configure(state="normal")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="normal")
         if hasattr(self, "impulse_start_button"):
             self.impulse_start_button.configure(state="normal")
         self.toggle_stop_button.configure(state="disabled")
@@ -620,6 +652,342 @@ class HeaterDynamicsMixin:
         self.toggle_last_label = label
         self.plot_toggle_transient(result)
         self.load_scan_into_prediction(folder)
+
+    def start_random_light_path_scan(self):
+        """Measure every off-path MZI on 18 random input/output light paths."""
+        try:
+            if self.measurement_busy() or self.toggle_test_running:
+                raise RuntimeError("Wait for the current measurement to finish")
+            if not self.controller.connected:
+                raise RuntimeError("Connect the voltage board first")
+            if not self.power_meter.connected or self.power_meter.settings["stream_format"] != "raw":
+                raise RuntimeError("Connect the DSO-X 2022A waveform detector first")
+            if not self.osa_output_switch.connected:
+                raise RuntimeError("Connect the JDSU output switch first")
+            if not self.newport_controller.connected:
+                raise RuntimeError("Connect the Newport laser controller first")
+            laser_slots = {port: variable.get() for port, variable in self.laser_slot_vars.items()}
+            self.laser_bank.configure(laser_slots, self.laser_settle_var.get())
+            parent_text = self.path_scan_folder_var.get().strip()
+            if not parent_text:
+                raise ValueError("Choose the light-path scan save folder")
+            parent = Path(parent_text).expanduser()
+            parent.mkdir(parents=True, exist_ok=True)
+            if not parent.is_dir():
+                raise ValueError("The light-path scan save destination is not a folder")
+            plans = plan_random_light_paths(self.network)
+            all_names = tuple(self.network.switches)
+            lows, highs = plan_levels(all_names, self.toggle_low_var.get(), self.toggle_high_var.get(),
+                                      self.controller.settings["calibration"])
+            cycles = int(self.toggle_cycles_var.get())
+            if not 1 <= cycles <= 10000:
+                raise ValueError("Cycles must be between 1 and 10000")
+            half_s = float(self.toggle_half_ms_var.get()) / 1000
+            if not math.isfinite(half_s) or not 0.002 <= half_s <= 10:
+                raise ValueError("Half-period must be between 2 ms and 10 s")
+            restore_text = self.path_restore_ms_var.get().strip()
+            restore_s = half_s if not restore_text else float(restore_text) / 1000
+            if not math.isfinite(restore_s) or not 0 <= restore_s <= 600:
+                raise ValueError("Path restore must be between 0 and 600000 ms")
+            notch = self.toggle_notch()
+            markers = self.toggle_markers_ms()
+            detector_high = self.dynamics_detector_high()
+            calibration = self.controller.settings["calibration"]
+            for plan in plans:
+                plan["voltages"] = {
+                    name: (state_voltages(name, plan["states"][name], calibration)
+                           if name in plan["states"] else 0.0)
+                    for name in all_names
+                }
+                plan["aggressors"] = tuple(name for name in all_names if name not in plan["states"])
+            levels = list(lows.values()) + list(highs.values())
+            levels += [voltage for plan in plans for voltage in plan["voltages"].values()]
+            self.confirm_voltage_sweep(sorted(set(levels)), names=all_names)
+            plan_file = write_light_path_plan(parent, plans)
+            total_runs = sum(len(plan["aggressors"]) for plan in plans)
+            marker_settings = (None if markers is None else
+                               dict(zip(("latency", "self_tau", "crosstalk_tau"), markers)))
+            notch_settings = {
+                "enabled": notch is not None,
+                "frequencies_hz": [] if notch is None else list(notch[0]),
+                "width_hz": None if notch is None else notch[1],
+            }
+            scan_settings = {
+                "mode": "random_light_path_scan",
+                "save_folder": str(parent.resolve()),
+                "strategy": {
+                    "inputs": list(range(1, self.network.size + 1)),
+                    "paths_per_input": 3,
+                    "output_pairs": [[1, 2], [3, 4], [5, 6]],
+                    "output_choice": "one random output from each final-stage switch pair",
+                    "route_choice": "one random physical route to each selected output",
+                    "path_switches": "calibrated bar/cross voltage",
+                    "off_path_switches": "0 V except the active aggressor",
+                },
+                "path_count": len(plans),
+                "aggressor_run_count": total_runs,
+                "waveform": "square",
+                "requested_low_v": self.toggle_low_var.get(),
+                "requested_high_v": self.toggle_high_var.get(),
+                "resolved_low_v": lows,
+                "resolved_high_v": highs,
+                "half_period_ms": half_s * 1000,
+                "cycles": cycles,
+                "initial_low_periods": 1,
+                "random_extra_delay_ms": 0.0,
+                "path_restore_ms": restore_s * 1000,
+                "path_restore_source": "half-period" if not restore_text else "explicit",
+                "markers_ms": marker_settings,
+                "notch": notch_settings,
+                "detector": {
+                    "name": "DSO-X 2022A",
+                    "settings": dict(self.power_meter.settings),
+                    "max_mean_v": detector_high,
+                },
+                "laser": {
+                    "input_to_slot": {str(port): slot for port, slot in laser_slots.items()},
+                    "settle_s": float(self.laser_settle_var.get()),
+                },
+                "voltage_calibration": calibration,
+            }
+            settings_file = write_light_path_scan_settings(plan_file, scan_settings)
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror("Random light-path scan", str(error), parent=self.heater_dynamics_parent())
+            return
+
+        run_s = half_s * (2 * cycles + 1)
+        total_s = total_runs * (run_s + restore_s)
+        self.toggle_test_running = True
+        self.toggle_stop = threading.Event()
+        for button in (self.toggle_start_button, self.toggle_scan_button, self.path_scan_button):
+            button.configure(state="disabled")
+        if hasattr(self, "impulse_start_button"):
+            self.impulse_start_button.configure(state="disabled")
+        self.toggle_stop_button.configure(state="normal")
+        self.toggle_status_var.set(
+            f"Random light-path scan: 18 paths, {total_runs} off-path runs. "
+            f"Path list saved as {plan_file.name}; settings as {settings_file.name}. "
+            f"Estimated time remaining: {remaining_time_text(total_s)}")
+        self.begin_activity("toggle_transient", "Random light-path scan...", total=total_s)
+        stop = self.toggle_stop
+
+        def worker():
+            completed_paths = []
+            last_result = None
+            error = None
+            lasers_started = False
+            previous_output = self.osa_output_switch.routed_output
+            previous_states = dict(self.network.states)
+            previous_voltages = {
+                name: self.controller.applied_voltages.get(name, self.controller.settings["voltage"][name])
+                for name in self.network.switches
+            }
+            completed_s = 0.0
+            completed_runs = 0
+            scan_started = time.monotonic()
+
+            def drive_path_paced(plan):
+                """Apply a random route exactly like the manual route control.
+
+                A complete 12-switch unpaced burst can overrun the voltage
+                board's serial receive buffer.  Off-path switches are cleared
+                first, then path switches are written one at a time through
+                Board.send's normal pacing.
+                """
+                for name in plan["aggressors"]:
+                    self.controller.drive_voltage(name, 0.0)
+                for name in plan["switches"]:
+                    self.controller.drive_voltage(name, plan["voltages"][name])
+
+            def estimated_remaining(work_done):
+                """Wall-clock estimate from completed and fractional aggressor runs."""
+                if work_done <= 0:
+                    return total_s
+                elapsed = max(0.001, time.monotonic() - scan_started)
+                return max(0.0, elapsed * (total_runs - work_done) / work_done)
+
+            try:
+                lasers_started = True
+                self.laser_bank.begin()
+                for path_number, plan in enumerate(plans, start=1):
+                    if stop.is_set():
+                        break
+                    remaining = estimated_remaining(completed_runs)
+                    self.after(0, lambda path_number=path_number, plan=plan, remaining=remaining:
+                               self.toggle_status_var.set(
+                                   f"Preparing path {path_number}/18: input {plan['input']} -> "
+                                   f"output {plan['output']}. Estimated time remaining: "
+                                   f"{remaining_time_text(remaining)}"))
+                    source = plan["input"] - 1
+                    output = plan["output"]
+                    self.osa_output_switch.select_output(output)
+                    # Establish the route in the dark.  The laser settling wait
+                    # then also gives the static path heaters time to approach
+                    # their operating point before the detector preflight.
+                    drive_path_paced(plan)
+                    full_states = {**dict.fromkeys(self.network.switches, True), **plan["states"]}
+                    self.network.states = full_states
+                    self.laser_bank.light_only(source)
+                    baseline_v = validate_detector_baseline(
+                        self.power_meter.read_current_power(duration_s=0.1), detector_high)
+                    folder = light_path_folder(parent, plan["input"], output)
+                    path_record = {
+                        "mode": "random_light_path_scan",
+                        "input": plan["input"],
+                        "output": output,
+                        "path_switches": list(plan["switches"]),
+                        "path_states": {name: ("cross" if crossed else "bar")
+                                        for name, crossed in plan["states"].items()},
+                        "all_switch_states": {name: ("cross" if crossed else "bar")
+                                              for name, crossed in full_states.items()},
+                        "path_voltages": plan["voltages"],
+                        "off_path_switches": list(plan["aggressors"]),
+                        "aggressor_low_voltages": {name: lows[name] for name in plan["aggressors"]},
+                        "aggressor_high_voltages": {name: highs[name] for name in plan["aggressors"]},
+                        "detector_baseline_v": baseline_v,
+                        "restore_delay_s": restore_s,
+                        "light_path_plan": plan_file.name,
+                        "scan_settings_file": settings_file.name,
+                    }
+                    (folder / "path.json").write_text(json.dumps(path_record, indent=2) + "\n", encoding="utf-8")
+                    rows = []
+                    path_results = []
+                    for aggressor in plan["aggressors"]:
+                        if stop.is_set():
+                            break
+                        # Make every run an independent "each alone" scan.  Reassert
+                        # the complete optical path, force every off-path MZI back to
+                        # 0 V, and let any response from the previous aggressor decay.
+                        drive_path_paced(plan)
+                        if restore_s:
+                            self.after(0, lambda path_number=path_number, plan=plan, aggressor=aggressor:
+                                       self.toggle_status_var.set(
+                                           f"Restoring path {path_number}/18, input {plan['input']} -> "
+                                           f"output {plan['output']}, before {aggressor}"))
+                            wait(restore_s, stop, time.sleep)
+                        completed_s += restore_s
+                        self.after(0, lambda done=completed_s: self.update_activity(
+                            "toggle_transient", done=done, detail="Path restored; starting isolated aggressor"))
+                        done_before = completed_s
+                        runs_before = completed_runs
+
+                        def progress(elapsed, samples, aggressor=aggressor, done_before=done_before,
+                                     runs_before=runs_before, path_number=path_number,
+                                     input_port=plan["input"], output=output):
+                            work_done = runs_before + min(1.0, max(0.0, elapsed / run_s))
+                            remaining = estimated_remaining(work_done)
+                            detail = (f"Path {path_number}/18, input {input_port} -> output {output}, "
+                                      f"{aggressor}: {elapsed:.1f}/{run_s:.1f} s, {samples:,} samples")
+
+                            def show_progress():
+                                self.update_activity("toggle_transient", done=done_before + elapsed, detail=detail)
+                                self.toggle_status_var.set(
+                                    f"{detail}. Estimated time remaining: {remaining_time_text(remaining)}")
+
+                            self.after(0, show_progress)
+
+                        target = folder / switch_folder_name(aggressor)
+                        row = {"aggressor": aggressor, "low_v": lows[aggressor],
+                               "high_v": highs[aggressor], "folder": target.name}
+                        try:
+                            result = run_toggle_transient(
+                                self.power_meter, self.controller, {aggressor: lows[aggressor]},
+                                {aggressor: highs[aggressor]}, half_s, cycles, stop=stop, progress=progress)
+                        except Exception as failure:
+                            row["error"] = str(failure)
+                            rows.append(row)
+                            completed_s += run_s
+                            completed_runs += 1
+                            continue
+                        finally:
+                            # Do not rely only on the toggled channel's local restore:
+                            # reassert the whole route so the next run starts from the
+                            # exact saved path configuration even after a failed run.
+                            drive_path_paced(plan)
+                        context = {**path_record, "aggressors": [aggressor], "jitter_ms": 0.0,
+                                   "markers_ms": (None if markers is None else
+                                                  dict(zip(("latency", "self_tau", "crosstalk_tau"), markers))),
+                                   "switch_states": path_record["all_switch_states"],
+                                   "applied_voltages": plan["voltages"]}
+                        save_toggle_transient(result, target, context)
+                        title = (f"Input {plan['input']} -> output {output} | aggressor {aggressor} | "
+                                 f"{lows[aggressor]:g}<->{highs[aggressor]:g} V | "
+                                 f"half-period {half_s * 1000:g} ms")
+                        export_figure(result, target / "toggle_edges.png", markers, title)
+                        if notch is not None:
+                            filtered = notched_result(result, *notch)
+                            applied = ", ".join(f"{value:g}" for value in filtered["notch"]["freqs_hz"]) or "none"
+                            export_figure(filtered, target / "toggle_edges_notch.png", markers,
+                                          f"{title} | notch {applied} Hz")
+                        row.update(summarize(result), rising_edges=result["rising"]["count"],
+                                   falling_edges=result["falling"]["count"],
+                                   jump_flags=len(result["jump_indices"]))
+                        rows.append(row)
+                        path_results.append((aggressor, result))
+                        last_result = (f"input {plan['input']} -> output {output}: {aggressor}", result)
+                        completed_s += run_s
+                        completed_runs += 1
+                    unit = path_results[-1][1].get("signal_unit", "ADC") if path_results else "ADC"
+                    write_scan_summary(folder, rows, markers, notch=notch, signal_unit=unit, waveform="square")
+                    if len(path_results) == len(plan["aggressors"]):
+                        completed_paths.append(folder)
+            except CalibrationStopped:
+                pass
+            except Exception as failure:
+                error = str(failure)
+            finally:
+                restore_errors = []
+                try:
+                    for name, voltage in previous_voltages.items():
+                        self.controller.drive_voltage(name, voltage)
+                except Exception as failure:
+                    restore_errors.append(f"switch voltages: {failure}")
+                self.network.states = previous_states
+                if lasers_started:
+                    try:
+                        self.laser_bank.finish()
+                    except Exception as failure:
+                        restore_errors.append(f"lasers: {failure}")
+                if previous_output is not None and previous_output != self.osa_output_switch.routed_output:
+                    try:
+                        self.osa_output_switch.select_output(previous_output)
+                    except Exception as failure:
+                        restore_errors.append(f"JDSU output: {failure}")
+                if restore_errors:
+                    restored = "Could not restore the bench: " + "; ".join(restore_errors)
+                    error = f"{error}; {restored}" if error else restored
+            self.after(0, lambda: self.finish_random_light_path_scan(
+                last_result, completed_paths, error, parent, total_runs))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_random_light_path_scan(self, last_result, completed_paths, error, parent, total_runs):
+        """Restore the toggle controls and display the last random-path result."""
+        self.toggle_test_running = False
+        self.toggle_stop = None
+        for button in (self.toggle_start_button, self.toggle_scan_button, self.path_scan_button):
+            button.configure(state="normal")
+        if hasattr(self, "impulse_start_button"):
+            self.impulse_start_button.configure(state="normal")
+        self.toggle_stop_button.configure(state="disabled")
+        if error:
+            self.finish_activity("toggle_transient", "Random light-path scan failed")
+            self.toggle_status_var.set(f"Failed: {error}. Partial results: {parent}")
+            messagebox.showerror("Random light-path scan", error, parent=self.heater_dynamics_parent())
+            return
+        if last_result is None:
+            self.finish_activity("toggle_transient", "Random light-path scan stopped")
+            self.toggle_status_var.set(f"Stopped. Partial results: {parent}")
+            return
+        label, result = last_result
+        completed = len(completed_paths)
+        state = "completed" if completed == 18 else "stopped"
+        detail = f"{state}: {completed}/18 paths; planned {total_runs} off-path runs. Saved under {parent}"
+        self.toggle_status_var.set(detail)
+        self.finish_activity("toggle_transient", f"Random light-path scan {state}: {completed}/18 paths")
+        self.toggle_last_result = result
+        self.toggle_last_label = label
+        self.plot_toggle_transient(result)
 
     def toggle_markers_ms(self):
         """(latency, self-heating τ, crosstalk τ) in ms, or None while a field is not a valid number."""
@@ -728,6 +1096,8 @@ class HeaterDynamicsMixin:
         self.toggle_stop = threading.Event()
         for button in (self.toggle_start_button, self.toggle_scan_button, self.impulse_start_button):
             button.configure(state="disabled")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="disabled")
         self.impulse_stop_button.configure(state="normal")
         active_expected_s = (recovery_s + repeats * (pulse_s + recovery_s)
                              + max(0, repeats - 1) * jitter_s / 2)
@@ -904,6 +1274,8 @@ class HeaterDynamicsMixin:
         self.refresh_hp_connection_buttons()
         for button in (self.toggle_start_button, self.toggle_scan_button, self.impulse_start_button):
             button.configure(state="normal")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="normal")
         self.impulse_stop_button.configure(state="disabled")
         if error or result is None or not result.get("count"):
             message = error or "Stopped before a complete pulse was captured"
@@ -1435,6 +1807,8 @@ class HeaterDynamicsMixin:
         self.coupling_stop_button.configure(state="normal")
         for button in (self.toggle_start_button, self.toggle_scan_button):
             button.configure(state="disabled")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="disabled")
         self.coupling_plan_var.set(self.describe_coupling_plan(plan))
         repeats = 2 if verify_opposite else 1
         total_s = repeats * plan.pair_count * (2 * cycles + 1) * half_s
@@ -1538,6 +1912,8 @@ class HeaterDynamicsMixin:
         self.coupling_stop_button.configure(state="normal")
         for button in (self.toggle_start_button, self.toggle_scan_button):
             button.configure(state="disabled")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="disabled")
         total_s = len(plan) * 2 * (2 * cycles + 1) * half_s
         self.begin_activity("light_check", f"Light check: {len(plan)} routes", total=len(plan))
         self.remember_bench("light_check")
@@ -1583,6 +1959,8 @@ class HeaterDynamicsMixin:
         self.coupling_stop_button.configure(state="disabled")
         for button in (self.toggle_start_button, self.toggle_scan_button):
             button.configure(state="normal")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="normal")
         self.power_down_after("light_check")
 
         def pct(value):
@@ -1664,6 +2042,8 @@ class HeaterDynamicsMixin:
         self.coupling_stop_button.configure(state="disabled")
         for button in (self.toggle_start_button, self.toggle_scan_button):
             button.configure(state="normal")
+        if hasattr(self, "path_scan_button"):
+            self.path_scan_button.configure(state="normal")
         self.power_down_after("thermal_coupling")
         detail = f"{len(self.coupling_pairs)} pair(s) measured"
         if failures:

@@ -1,16 +1,23 @@
+import csv
 import json
+import random
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from benes.hardware.power_meter import ArduinoPowerMeter
 from benes.hardware.voltage_controller import BenesVoltageController
+from benes.core.network import BenesNetwork
 from benes.measurements.toggle_transient import (edge_average, plan_levels, run_toggle_transient,
+                                                 light_path_folder, plan_random_light_paths,
                                                  run_triangle_transient, save_toggle_transient,
-                                                 triangle_ramp_parameters)
+                                                 triangle_ramp_parameters, write_light_path_plan,
+                                                 write_light_path_scan_settings,
+                                                 validate_detector_baseline)
 
 
 class FakeBoard:
@@ -48,6 +55,74 @@ class ToggleTransientTests(unittest.TestCase):
         self.assertEqual(count, 2)  # 0 runs off the start, 7 off the end; 6 + 2 == len still fits
         mean, std, count = edge_average(values, [2, 6], pre=2, post=2)
         self.assertEqual((mean, std, count), ([0, 0, 1, 1], [0, 0, 0, 0], 2))
+
+    def test_random_light_path_plan_covers_three_distinct_output_switches_per_input(self):
+        network = BenesNetwork()
+        plans = plan_random_light_paths(network, random.Random(17))
+        self.assertEqual(len(plans), 18)
+        for input_port in range(1, 7):
+            chosen = [plan for plan in plans if plan["input"] == input_port]
+            self.assertEqual(len(chosen), 3)
+            self.assertEqual({(plan["output"] - 1) // 2 for plan in chosen}, {0, 1, 2})
+            for plan in chosen:
+                self.assertEqual(tuple(plan["states"]), plan["switches"])
+                self.assertEqual(network.trace(input_port - 1, {
+                    **dict.fromkeys(network.switches, True), **plan["states"]}).rows[-1], plan["output"] - 1)
+
+        folder = light_path_folder(self.folder, 2, 6, datetime(2026, 12, 15, 14, 30, 45))
+        self.assertEqual(folder.name, "20261215-143045-input2-output6")
+
+    def test_light_path_plan_csv_lists_every_planned_route(self):
+        plans = [
+            {
+                "input": 1,
+                "output": 6,
+                "switches": ("S1.1", "S3.1", "S5.3"),
+                "states": {"S1.1": False, "S3.1": True, "S5.3": False},
+                "voltages": {"S1.1": 2.1, "S3.1": 0.0, "S5.3": 2.7},
+                "aggressors": ("S2.1", "S4.1"),
+            },
+            {
+                "input": 2,
+                "output": 3,
+                "switches": ("S1.1", "S3.2", "S5.2"),
+                "states": {"S1.1": True, "S3.2": False, "S5.2": True},
+                "voltages": {"S1.1": 0.0, "S3.2": 2.2, "S5.2": 0.0},
+                "aggressors": ("S2.2",),
+            },
+        ]
+        path = write_light_path_plan(self.folder, plans, datetime(2026, 12, 15, 16, 5, 7))
+
+        self.assertEqual(path.name, "20261215-160507-light-paths.csv")
+        with open(path, newline="", encoding="utf-8-sig") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([row["order"] for row in rows], ["1", "2"])
+        self.assertEqual((rows[0]["input"], rows[0]["output"]), ("1", "6"))
+        self.assertEqual(rows[0]["path_switches"], "S1.1 -> S3.1 -> S5.3")
+        self.assertEqual(rows[0]["path_states"], "S1.1=bar; S3.1=cross; S5.3=bar")
+        self.assertEqual(rows[0]["path_voltages"], "S1.1=2.1 V; S3.1=0 V; S5.3=2.7 V")
+        self.assertEqual(rows[0]["off_path_switches"], "S2.1; S4.1")
+
+        settings_path = write_light_path_scan_settings(path, {
+            "mode": "random_light_path_scan", "half_period_ms": 8000, "cycles": 30,
+        })
+        self.assertEqual(settings_path.name, "20261215-160507-light-paths-settings.json")
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(settings["light_path_plan"], path.name)
+        self.assertEqual((settings["half_period_ms"], settings["cycles"]), (8000, 30))
+
+    def test_random_path_remaining_time_is_compact_and_rounds_up(self):
+        from benes.gui.heater_dynamics import remaining_time_text
+
+        self.assertEqual(remaining_time_text(0), "0 s")
+        self.assertEqual(remaining_time_text(4.01), "5 s")
+        self.assertEqual(remaining_time_text(65), "1 min 05 s")
+        self.assertEqual(remaining_time_text(3725), "1 h 02 min")
+
+    def test_detector_baseline_rejects_saturated_random_path(self):
+        self.assertEqual(validate_detector_baseline(SimpleNamespace(raw_mean=0.57), 0.8), 0.57)
+        with self.assertRaisesRegex(RuntimeError, r"3\.32 V exceeds.*0\.8 V.*saturated"):
+            validate_detector_baseline(SimpleNamespace(raw_mean=3.32), 0.8)
 
     def test_unpaced_drive_is_one_write_and_refuses_everything_on_one_bad_value(self):
         writes = []
@@ -237,12 +312,12 @@ class ToggleTransientTests(unittest.TestCase):
         app.toggle_markers_ms = lambda: HeaterDynamicsMixin.toggle_markers_ms(app)
         app.toggle_dataset_root = lambda: HeaterDynamicsMixin.toggle_dataset_root(app)
         app.toggle_notch = lambda: HeaterDynamicsMixin.toggle_notch(app)
-        def fake_run(meter, controller, low, high, ms_per_v, half_s, cycles, name, stop=None, progress=None):
-            runs.append((name, low, high, ms_per_v, half_s))
-            return self.synthetic_result() | {"lows": {name: low}, "highs": {name: high},
-                                               "cycles": cycles, "waveform": "triangle",
-                                               "half_period_s": half_s, "ramp_duration_s": 0.2,
-                                               "ramp_ms_per_v": ms_per_v,
+        def fake_run(meter, controller, lows, highs, half_s, cycles, stop=None, progress=None, **_kwargs):
+            name = next(iter(lows))
+            runs.append((name, lows[name], highs[name], half_s))
+            return self.synthetic_result() | {"lows": lows, "highs": highs,
+                                               "cycles": cycles, "waveform": "square",
+                                               "half_period_s": half_s, "jitter_s": 0.0,
                                                "completed_edges": 10, "elapsed_s": 0.2, "skipped_bytes": 0}
 
         class Inline:
@@ -252,11 +327,11 @@ class ToggleTransientTests(unittest.TestCase):
             def start(self):
                 self.target()
 
-        with patch("benes.gui.heater_dynamics.run_triangle_transient", fake_run), \
+        with patch("benes.gui.heater_dynamics.run_toggle_transient", fake_run), \
                 patch("benes.gui.heater_dynamics.threading.Thread", Inline):
             HeaterDynamicsMixin.start_toggle_transient(app, scan=True)
-        self.assertEqual(runs, [("S1.1", 0.0, 2.0, 100.0, 0.25),
-                                ("S1.2", 0.0, 2.0, 100.0, 0.25)])
+        self.assertEqual(runs, [("S1.1", 0.0, 2.0, 0.25),
+                                ("S1.2", 0.0, 2.0, 0.25)])
         results, rows, folder, error, root = finished[0]
         self.assertIsNone(error)
         self.assertEqual(root, dataset)
@@ -268,8 +343,8 @@ class ToggleTransientTests(unittest.TestCase):
             self.assertEqual(settings["mode"], "aggressor_scan")
             self.assertEqual(settings["output"], 4)
             self.assertEqual(settings["jitter_ms"], 0)
-            self.assertEqual((settings["waveform"], settings["ramp_ms_per_v"]), ("triangle", 100.0))
-            self.assertEqual((settings["half_period_s"], settings["ramp_duration_s"]), (0.25, 0.2))
+            self.assertEqual(settings["waveform"], "square")
+            self.assertEqual(settings["half_period_s"], 0.25)
             self.assertTrue((folder / name / "toggle_edges_notch.png").exists())
         self.assertEqual(optical[1:], ["lasers_begin", ("select_output", 4),
                                        ("light_only", 3), "lasers_finish"])
@@ -277,6 +352,132 @@ class ToggleTransientTests(unittest.TestCase):
         self.assertEqual((settings["input"], settings["output"]), (4, 4))
         for name in ("summary.png", "overlay.png", "overlay_notch.png"):
             self.assertTrue((folder / name).exists(), name)
+
+    def test_random_light_path_scan_zeros_off_path_switches_and_restores_the_bench(self):
+        from benes.gui.heater_dynamics import HeaterDynamicsMixin
+
+        names = ("S1.1", "S2.1", "S3.1")
+        unpaced_drives, paced_drives, optical, finished, waits, run_starts = [], [], [], [], [], []
+        var = lambda value: SimpleNamespace(get=lambda: value, set=lambda *_: None)
+
+        class Controller:
+            connected = True
+            applied_voltages = dict.fromkeys(names, 0.5)
+            settings = {
+                "voltage": dict.fromkeys(names, 0.5),
+                "calibration": {name: {"straight": 2.0, "cross": 0.0} for name in names},
+            }
+
+            def drive_unpaced(self, voltages):
+                unpaced_drives.append(dict(voltages))
+                self.applied_voltages.update(voltages)
+
+            def drive_voltage(self, name, voltage):
+                paced_drives.append((name, voltage))
+                self.applied_voltages[name] = voltage
+                return voltage
+
+        app = SimpleNamespace(
+            measurement_busy=lambda: False, toggle_test_running=False,
+            controller=Controller(),
+            power_meter=SimpleNamespace(
+                connected=True, settings={"stream_format": "raw"},
+                read_current_power=lambda **_kwargs: SimpleNamespace(raw_mean=0.25)),
+            newport_controller=SimpleNamespace(connected=True),
+            laser_slot_vars={port: var(7 - port) for port in range(1, 7)}, laser_settle_var=var("0"),
+            laser_bank=SimpleNamespace(
+                configure=lambda *args: optical.append("configure"),
+                begin=lambda: optical.append("begin"),
+                light_only=lambda source: optical.append(("light", source)),
+                finish=lambda: optical.append("finish")),
+            osa_output_switch=SimpleNamespace(
+                connected=True, routed_output=6,
+                select_output=lambda output: (optical.append(("output", output)),
+                                              setattr(app.osa_output_switch, "routed_output", output))),
+            network=SimpleNamespace(size=6, switches=dict.fromkeys(names), states=dict.fromkeys(names, True)),
+            path_scan_folder_var=var(str(self.folder)),
+            toggle_low_var=var("0"), toggle_high_var=var("4"), toggle_cycles_var=var("2"),
+            toggle_half_ms_var=var("50"), path_restore_ms_var=var("25"),
+            toggle_start_button=SimpleNamespace(configure=lambda **kw: None),
+            toggle_scan_button=SimpleNamespace(configure=lambda **kw: None),
+            path_scan_button=SimpleNamespace(configure=lambda **kw: None),
+            toggle_stop_button=SimpleNamespace(configure=lambda **kw: None),
+            toggle_status_var=var(""),
+            hp_bnc_high_adc_var=var("4.5"),
+            confirm_voltage_sweep=lambda *args, **kwargs: None,
+            dynamics_detector_high=lambda: 4.5,
+            toggle_notch=lambda: None, toggle_markers_ms=lambda: (1.0, 0.5, 2.0),
+            begin_activity=lambda *args, **kwargs: None,
+            update_activity=lambda *args, **kwargs: None,
+            after=lambda _delay, callback: callback(),
+            finish_random_light_path_scan=lambda *args: finished.append(args),
+        )
+
+        def fake_run(_meter, controller, lows, highs, half_s, cycles, **_kwargs):
+            run_starts.append(dict(controller.applied_voltages))
+            # Simulate a run disturbing every cached voltage.  The random-path
+            # loop must still restore the complete path before the next run.
+            controller.applied_voltages.update(dict.fromkeys(names, 9.0))
+            return self.synthetic_result() | {
+                "lows": lows, "highs": highs, "half_period_s": half_s, "cycles": cycles,
+                "completed_edges": 4, "elapsed_s": 0.2, "skipped_bytes": 0, "jitter_s": 0.0,
+            }
+
+        class Inline:
+            def __init__(self, target, daemon=None):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        plan = [{"input": 1, "output": 2, "states": {"S1.1": False}, "switches": ("S1.1",)}]
+        with patch("benes.gui.heater_dynamics.plan_random_light_paths", return_value=plan), \
+                patch("benes.gui.heater_dynamics.run_toggle_transient", fake_run), \
+                patch("benes.gui.heater_dynamics.export_figure"), \
+                patch("benes.gui.heater_dynamics.write_scan_summary"), \
+                patch("benes.gui.heater_dynamics.wait", lambda seconds, *_args: waits.append(seconds)), \
+                patch("benes.gui.heater_dynamics.threading.Thread", Inline):
+            HeaterDynamicsMixin.start_random_light_path_scan(app)
+
+        path_voltages = {"S1.1": 2.0, "S2.1": 0.0, "S3.1": 0.0}
+        self.assertEqual(unpaced_drives, [])
+        self.assertEqual(run_starts, [path_voltages, path_voltages])
+        self.assertEqual(waits, [0.025, 0.025])
+        path_write = [("S2.1", 0.0), ("S3.1", 0.0), ("S1.1", 2.0)]
+        self.assertEqual(paced_drives[:-3], path_write * 5)
+        self.assertEqual(paced_drives[-3:], [(name, 0.5) for name in names])
+        self.assertEqual(app.network.states, dict.fromkeys(names, True))
+        self.assertEqual(optical, ["configure", "begin", ("output", 2), ("light", 0), "finish", ("output", 6)])
+        last_result, completed_paths, error, parent, total_runs = finished[0]
+        self.assertIsNone(error)
+        self.assertEqual((len(completed_paths), parent, total_runs), (1, self.folder, 2))
+        path_folder = completed_paths[0]
+        self.assertRegex(path_folder.name, r"^\d{8}-\d{6}-input1-output2$")
+        plan_files = list(self.folder.glob("*-light-paths.csv"))
+        self.assertEqual(len(plan_files), 1)
+        settings_files = list(self.folder.glob("*-light-paths-settings.json"))
+        self.assertEqual(len(settings_files), 1)
+        scan_settings = json.loads(settings_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(scan_settings["light_path_plan"], plan_files[0].name)
+        self.assertEqual(scan_settings["strategy"]["output_pairs"], [[1, 2], [3, 4], [5, 6]])
+        self.assertEqual(scan_settings["resolved_low_v"], dict.fromkeys(names, 0.0))
+        self.assertEqual(scan_settings["resolved_high_v"], dict.fromkeys(names, 4.0))
+        self.assertEqual(scan_settings["path_restore_ms"], 25.0)
+        self.assertEqual(scan_settings["detector"]["max_mean_v"], 4.5)
+        self.assertEqual(scan_settings["laser"], {
+            "input_to_slot": {"1": 6, "2": 5, "3": 4, "4": 3, "5": 2, "6": 1},
+            "settle_s": 0.0,
+        })
+        path_record = json.loads((path_folder / "path.json").read_text(encoding="utf-8"))
+        self.assertEqual(path_record["off_path_switches"], ["S2.1", "S3.1"])
+        self.assertEqual(path_record["restore_delay_s"], 0.025)
+        self.assertEqual(path_record["detector_baseline_v"], 0.25)
+        self.assertEqual(path_record["scan_settings_file"], settings_files[0].name)
+        self.assertEqual(path_record["aggressor_low_voltages"], {"S2.1": 0.0, "S3.1": 0.0})
+        self.assertEqual(path_record["aggressor_high_voltages"], {"S2.1": 4.0, "S3.1": 4.0})
+        self.assertEqual(path_record["light_path_plan"], plan_files[0].name)
+        for name in ("S2_1", "S3_1"):
+            self.assertTrue((path_folder / name / "settings.json").is_file())
 
     def test_triangle_scan_sends_gradual_up_and_down_ramps_and_restores_voltage(self):
         self.assertAlmostEqual(triangle_ramp_parameters(0, 4, 100)[0], 0.4)

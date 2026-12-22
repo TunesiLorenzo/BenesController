@@ -8,7 +8,7 @@
     "6": 8
   },
   "resource": "GPIB0::5::INSTR",
-  "selected_output": 5,
+  "selected_output": 1,
   "settle_s": 3.0,
   "timeout_s": 5.0
 }

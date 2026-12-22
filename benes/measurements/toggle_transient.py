@@ -59,6 +59,96 @@ def plan_levels(names, low, high, calibration):
     return lows, highs
 
 
+def validate_detector_baseline(reading, maximum_v):
+    """Return the raw DSO-X mean, rejecting an unusable optical baseline."""
+    mean_v = float(reading.raw_mean)
+    maximum_v = float(maximum_v)
+    if not math.isfinite(mean_v):
+        raise RuntimeError("The DSO-X baseline is not finite")
+    if abs(mean_v) > maximum_v:
+        raise RuntimeError(
+            f"DSO-X baseline {mean_v:.3g} V exceeds the configured {maximum_v:g} V maximum. "
+            "The detector/photoreceiver may be saturated; reduce the Newport laser current or "
+            "optical power, then restart the scan")
+    return mean_v
+
+
+def plan_random_light_paths(network, random_source=None):
+    """Plan three random paths per input, one to each output-switch pair.
+
+    The last Beneš stage contains the three switches serving outputs 1/2,
+    3/4 and 5/6.  Choosing one output from every pair gives each input three
+    distinct output switches, while choosing one of ``network.routes`` keeps
+    the physical route random as well.
+    """
+    generator = random_source or random.SystemRandom()
+    plans = []
+    for source in range(network.size):
+        destinations = [generator.choice(pair) for pair in ((0, 1), (2, 3), (4, 5))]
+        generator.shuffle(destinations)
+        for destination in destinations:
+            routes = network.routes(source, destination)
+            if not routes:
+                raise RuntimeError(f"No physical path from input {source + 1} to output {destination + 1}")
+            route = generator.choice(routes)
+            plans.append({
+                "input": source + 1,
+                "output": destination + 1,
+                "states": dict(route.states),
+                "switches": tuple(name for name, _crossed in route.states),
+            })
+    return plans
+
+
+def light_path_folder(parent, input_port, output_port, now=None) -> Path:
+    """Create ``date-time-inputX-outputY`` below the user-selected parent."""
+    moment = datetime.now() if now is None else now
+    folder = Path(parent) / f"{moment:%Y%m%d-%H%M%S}-input{int(input_port)}-output{int(output_port)}"
+    folder.mkdir(parents=True, exist_ok=False)
+    return folder
+
+
+def write_light_path_plan(parent, plans, now=None) -> Path:
+    """Write one human-readable CSV containing every path planned for a run."""
+    moment = datetime.now() if now is None else now
+    parent = Path(parent)
+    base = parent / f"{moment:%Y%m%d-%H%M%S}-light-paths"
+    path = base.with_suffix(".csv")
+    suffix = 2
+    while path.exists():
+        path = parent / f"{base.name}-{suffix}.csv"
+        suffix += 1
+    fields = ("order", "input", "output", "path_switches", "path_states", "path_voltages",
+              "off_path_switches")
+    with open(path, "x", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for order, plan in enumerate(plans, start=1):
+            states = plan["states"]
+            voltages = plan.get("voltages", {})
+            writer.writerow({
+                "order": order,
+                "input": plan["input"],
+                "output": plan["output"],
+                "path_switches": " -> ".join(plan["switches"]),
+                "path_states": "; ".join(
+                    f"{name}={'cross' if crossed else 'bar'}" for name, crossed in states.items()),
+                "path_voltages": "; ".join(
+                    f"{name}={float(voltages[name]):g} V" for name in plan["switches"] if name in voltages),
+                "off_path_switches": "; ".join(plan.get("aggressors", ())),
+            })
+    return path
+
+
+def write_light_path_scan_settings(plan_file, settings) -> Path:
+    """Write the settings shared by every path and aggressor in one random scan."""
+    plan_file = Path(plan_file)
+    path = plan_file.with_name(f"{plan_file.stem}-settings.json")
+    payload = {"light_path_plan": plan_file.name, **dict(settings)}
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def edge_average(values, edges, pre, post):
     """Mean and standard deviation of ``values`` around each edge index.
 

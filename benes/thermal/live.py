@@ -41,7 +41,9 @@ class StepResponse:
     """Arm temperature rises for a 1 W step of each heater at t = 0.
 
     Outputs are two rows per probe, hot arm then cold arm, in ``probe_names`` order, then one row
-    per waveguide route in ``route_names`` order: the integral of the rise along it, K um per W.
+    per waveguide route in ``route_names`` order: the integral of the rise along it, K um per W;
+    then, with ``heater_rows``, one row per heater: its power-weighted mean rise (what sets its
+    resistance), in ``heater_names`` order.
     """
 
     times_s: np.ndarray            # (T,), starting at 0
@@ -51,6 +53,12 @@ class StepResponse:
     probe_names: list[str]
     settled: bool = True           # False when the integration stopped before reaching the steady state
     route_names: list[str] = field(default_factory=list)
+    heater_rows: bool = False
+
+    @property
+    def heater_offset(self) -> int:
+        """Index of the first heater row (valid with ``heater_rows``)."""
+        return 2 * len(self.probe_names) + len(self.route_names)
 
     @property
     def settle_s(self) -> float:
@@ -66,6 +74,37 @@ class StepResponse:
         values[lags <= 0] = 0.0
         values[lags >= t[-1]] = self.steady
         return values
+
+    def filtered(self, delay_s: float, tau_s: float, poles: int = 2) -> "StepResponse":
+        """The response to a power step that arrives through a dead time and ``poles`` equal poles.
+
+        This is the drive (measurement-chain) stage: the lag between the PC write and the heater
+        power, which the thermal model does not contain. Each increment of the stored response is
+        convolved exactly with the stage's own step response, the regularised incomplete gamma
+        function P(n, t / tau) shifted by ``delay_s``.
+        """
+        from scipy.special import gammainc
+
+        if delay_s < 0 or tau_s < 0 or poles < 1:
+            raise ValueError("The drive stage needs a delay and a time constant of zero or more")
+        if delay_s == 0 and tau_s == 0:
+            return self
+        t = self.times_s
+        middles = 0.5 * (t[1:] + t[:-1])                      # each increment sits mid-interval
+        increments = np.diff(self.response, axis=0)          # (T-1, outputs, heaters)
+        span = (12 + 2 * poles) * tau_s
+        own = np.linspace(0.0, span, 120)[1:] if tau_s > 0 else np.zeros(0)
+        times = np.unique(np.concatenate(([0.0], t + delay_s, delay_s + own, t[-1] + delay_s + own)))
+
+        def stage(lag):
+            lag = np.maximum(lag, 0.0)
+            return gammainc(poles, lag / tau_s) if tau_s > 0 else (lag > 0).astype(float)
+
+        weights = stage(times[:, None] - delay_s - middles[None, :])          # (times, T-1)
+        values = (weights @ increments.reshape(len(increments), -1)).reshape((len(times),) + self.steady.shape)
+        values += stage(times - delay_s)[:, None, None] * self.response[0]
+        return StepResponse(times, values, self.steady.copy(), list(self.heater_names), list(self.probe_names),
+                            self.settled, list(self.route_names), self.heater_rows)
 
     def arm_gain_k_per_w(self, probe_heaters: Mapping[str, str]) -> dict[str, float]:
         """Steady hot - cold rise of each probe per W of its own heater."""
@@ -92,13 +131,18 @@ def compute_step_response(
     progress: Callable[[float, float], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     routes: Mapping[str, np.ndarray] | None = None,
+    floor: float | None = None,
+    heater_rows: bool = False,
 ) -> StepResponse:
     """Implicit-Euler step response of every heater, ``steps_per_level`` steps per time step size.
 
     The step size grows by ``growth`` per level until every probe row is within ``tolerance`` of
-    the largest steady rise (arm rows and route rows each against their own largest). ``routes``
-    adds the temperature integral along each waveguide route. ``progress(time_s, residual)``
-    reports each level.
+    the largest steady rise (arm rows and route rows each against their own largest). With
+    ``floor`` every (row, heater) element must instead be within ``tolerance`` of its own steady
+    value plus ``floor`` times the largest: crosstalk rows, a thousand times smaller than the
+    self-heating, then settle on their own (slow, chip-scale) time scale. ``routes`` adds the
+    temperature integral along each waveguide route. ``progress(time_s, residual)`` reports each
+    level.
     """
 
     import scipy.sparse as sp
@@ -124,13 +168,19 @@ def compute_step_response(
     route_names = list(routes or {})
     if route_names:
         sampling = sp.vstack([sampling] + [line_integral_row(grid, routes[name], handle) for name in route_names]).tocsr()
+    if heater_rows:
+        # Power-weighted mean temperature of each heater: its own Joule-heat distribution as weights.
+        weights = sp.csr_matrix(source.T / np.maximum(source.sum(axis=0), 1e-300)[:, None])
+        sampling = sp.vstack([sampling, weights]).tocsr()
     arm_rows = 2 * len(probes)
 
     steady = sampling @ _factorize(stiffness)(source)
     scale = np.ones((len(steady), 1))
     scale[:arm_rows] = np.abs(steady[:arm_rows]).max() or 1.0
     if route_names:
-        scale[arm_rows:] = np.abs(steady[arm_rows:]).max() or 1.0
+        scale[arm_rows:arm_rows + len(route_names)] = np.abs(steady[arm_rows:arm_rows + len(route_names)]).max() or 1.0
+    if heater_rows:
+        scale[arm_rows + len(route_names):] = np.abs(steady[arm_rows + len(route_names):]).max() or 1.0
     rise = np.zeros_like(source)
     times, values = [0.0], [np.zeros_like(steady)]
     t, dt, residual = 0.0, first_step_s, math.inf
@@ -144,7 +194,10 @@ def compute_step_response(
             t += dt
             times.append(t)
             values.append(sampling @ rise)
-        residual = float((np.abs(values[-1] - steady) / scale).max())
+        if floor is None:
+            residual = float((np.abs(values[-1] - steady) / scale).max())
+        else:
+            residual = float((np.abs(values[-1] - steady) / (np.abs(steady) + floor * scale)).max())
         if progress is not None:
             progress(t, residual)
         if residual <= tolerance or t >= max_time_s:
@@ -152,7 +205,7 @@ def compute_step_response(
         dt *= growth
     return StepResponse(np.asarray(times), np.asarray(values), np.asarray(steady),
                         [s.heater.name for s in solutions], [p.name for p in probes], residual <= tolerance,
-                        route_names)
+                        route_names, heater_rows)
 
 
 @dataclass

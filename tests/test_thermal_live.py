@@ -120,5 +120,22 @@ class LiveTests(unittest.TestCase):
         self.assertIsNone(live.channel_of("S5.3"))
 
 
+class LiveProbeCallbackTests(LiveTests):
+    test_response_settles_on_the_steady_state = test_replay_matches_the_full_transient = None
+
+    def test_live_probes_match_the_recorded_arm_traces(self):
+        seen = []
+        circuit = self.circuit(Waveform("step", 0.0, 1.0, delay_s=10e-6))
+        result = simulate_network(self.grid, self.solutions, circuit, 40e-6, 2e-6, 20.0, SUBSTRATE_H, self.probes,
+                                  probe_heaters={"S1.1": "H1"},
+                                  live_probes=lambda t, arm, gains: seen.append((t, arm.copy(), dict(gains))))
+        self.assertEqual(len(seen), len(result.times_s))
+        t, arm, gains = seen[-1]
+        trace = result.arm_traces["S1.1"]
+        self.assertAlmostEqual(arm[0], trace.hot_temperature_c[-1] - 20.0)
+        self.assertAlmostEqual(arm[1], trace.cold_temperature_c[-1] - 20.0)
+        self.assertAlmostEqual(gains["S1.1"], result.arm_gain_k_per_w["S1.1"])
+
+
 if __name__ == "__main__":
     unittest.main()
